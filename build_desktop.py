@@ -19,7 +19,7 @@ PAYLOAD = (
     "performance.html", "performance.py", "task_profile.py", "timing.py", "test_checkout_e2e.py",
     "TaskTimingChart.tsx", "task_timing.css", "PaymentSettings.tsx",
     "baitiao_config.py", "baitiao_checkout.py", "payment_menu.py", "test_baitiao_config.py",
-    "test_baitiao_checkout.py", "test_payment_ui.py",
+    "test_baitiao_checkout.py", "test_payment_ui.py", "order_history.py", "test_order_history.py",
 )
 DOCUMENTS = ("LICENSE", "THIRD_PARTY_NOTICES.md", "desktop/START-HERE.md")
 

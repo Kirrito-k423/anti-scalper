@@ -38,7 +38,7 @@
 在 macOS 上安装 Go、Python 3 和 Apple 命令行开发工具，在项目根目录执行以下命令。构建器生成 Windows x64 和 macOS Universal 两份压缩包。
 
 ```sh
-python3 build_desktop.py --version v0.3.0 --target all --output-dir dist/release
+python3 build_desktop.py --version v0.3.1 --target all --output-dir dist/release
 ```
 
 两个平台的原生验证覆盖启动器自检、本地服务和模拟购买。[GitHub Actions](https://github.com/Kirrito-k423/anti-scalper/actions)

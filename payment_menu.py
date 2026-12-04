@@ -4,8 +4,8 @@ import re
 
 from playwright.async_api import TimeoutError as BrowserTimeout
 
-from assistant.adapters.jd import JDAdapter
 from assistant.models import NeedsHuman
+from order_history import OrderHistoryJDAdapter
 
 
 PAYMENT_ROWS = '[class*="modePaymentLi-"]'
@@ -30,7 +30,7 @@ async def expand_payment_methods(page):
     return True
 
 
-class PaymentMenuJDAdapter(JDAdapter):
+class PaymentMenuJDAdapter(OrderHistoryJDAdapter):
     async def ensure_manual_payment(self):
         rows = self.page.locator(PAYMENT_ROWS)
         target = rows.filter(has_text=re.compile(r"^微信支付$"))

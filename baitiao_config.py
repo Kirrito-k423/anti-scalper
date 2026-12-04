@@ -11,6 +11,7 @@ from starlette.routing import Mount
 from assistant import app as upstream_app
 from assistant import engine as upstream_engine
 from assistant.models import OrderResult, Status, TaskConfig
+from order_history import OrderHistoryJDAdapter
 
 
 BAITIAO_PERIODS = (1, 3, 6, 12, 24)
@@ -119,6 +120,8 @@ def create_checkout_app(data, adapter_factory=None):
     # The pinned Engine validates persisted config again at start, resume,
     # finish and reset. Store already serializes the passed Pydantic model.
     upstream_engine.TaskConfig = BaitiaoTaskConfig
+    # The upstream preflight route constructs its adapter directly.
+    upstream_app.JDAdapter = OrderHistoryJDAdapter
     app = upstream_app.create_app(data=data, adapter_factory=make_adapter)
     _install_order_lifecycle(app.state.engine)
     routes = app.router.routes

@@ -15,6 +15,7 @@ FILES = (
     "task_profile.py", "test_task_profile.py", "TaskTimingChart.tsx", "task_timing.css",
     "PaymentSettings.tsx", "baitiao_config.py", "baitiao_checkout.py", "payment_menu.py",
     "test_baitiao_config.py", "test_baitiao_checkout.py", "test_payment_ui.py",
+    "order_history.py", "test_order_history.py",
     "performance.html", "test_checkout_e2e.py", "e2e-sample.json", "package_local.py",
 )
 

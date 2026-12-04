@@ -21,7 +21,8 @@ if __name__ == "__main__":
     from local_platform import UPSTREAM
     sys.path.insert(0, str(UPSTREAM))
     suite = [Path(__file__).resolve().with_name(name) for name in
-             ("test_checkout_e2e.py", "test_baitiao_config.py", "test_baitiao_checkout.py", "test_payment_ui.py")]
+             ("test_checkout_e2e.py", "test_baitiao_config.py", "test_baitiao_checkout.py",
+              "test_payment_ui.py", "test_order_history.py")]
     raise SystemExit(pytest.main(["-q", *map(str, suite)]))
 
 import httpx
