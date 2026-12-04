@@ -1,6 +1,7 @@
 """通过离线 HTTP 请求复测归档、只读恢复与同款任务启用。"""
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 
@@ -168,3 +169,81 @@ async def test_confirmed_order_survives_delete_and_restore(tmp_path, monkeypatch
         restored = (await client.post(old + "/restore")).json()
         assert restored["result"] == result and restored["submission_order_id"] == oid
         assert restored["status"] == "succeeded" and adapter.preparations == 0
+
+
+def prepared(store, path):
+    url = seed(store, True)
+    key = url.split("/")[-1]
+    task = store.get(key)
+    store.update(key, config=dict(task["config"], baitiao_periods=3))
+    quote = {"intent": task["submit_intent"], "sku": task["config"]["product"]["sku"], "periods": 3,
+             "discount_cents": 0, "fee_cents": 0, "total": 90, "installments": [30, 30, 30],
+             "dispatch_state": "prepared"}
+    file = path / "baitiao-terms" / (key + ".json")
+    file.parent.mkdir(exist_ok=True)
+    file.write_text(json.dumps(quote), encoding="utf-8")
+    return url, key, quote, file
+
+
+@pytest.mark.asyncio
+async def test_rearm_preserves_same_task_and_snapshot_without_buying(tmp_path, monkeypatch):
+    async with service(tmp_path, monkeypatch) as (app, adapter, client):
+        store = app.state.store
+        url, key, quote, file = prepared(store, tmp_path)
+        before = store.get(key)
+        api = url + "/rearm-unsubmitted"
+        body = {"submit_intent": before["submit_intent"]}
+        assert (await client.post(api, json=body)).status_code == 401
+        await login(app, client)
+        assert (await client.post(api, json=body, headers={"origin": "http://other.example"})).status_code == 403
+        assert (await client.get(api)).json() == {"eligible": True}
+        both = await asyncio.gather(client.post(api, json=body), client.post(api, json=body))
+        assert both[0].json() == both[1].json()
+        restored = both[0].json()
+        assert restored["id"] == key and restored["status"] == "draft" and restored["config"] == before["config"]
+        assert all(restored[k] is None for k in ("submit_intent", "submitted_at", "baseline", "result", "screenshot"))
+        assert adapter.preparations == 0 and not app.state.engine.busy
+        assert not (await client.get(api)).json()["eligible"]
+        rows = store.db.execute("SELECT snapshot FROM task_resets WHERE task_id=?", (key,)).fetchall()
+        assert len(rows) == 1
+        snapshot = json.loads(rows[0][0])
+        assert snapshot.pop("unsubmitted_quote") == quote and snapshot == before
+        # An old journal can never unlock a later attempt on this same task.
+        store.update(key, status=Status.WAITING, submit_intent="later")
+        assert not (await client.get(api)).json()["eligible"]
+        assert (await client.post(api, json={"submit_intent": "later"})).status_code == 409
+        file.write_text(json.dumps(dict(quote, intent="later")), encoding="utf-8")
+        assert (await client.post(api, json=body)).status_code == 409
+        (await client.post(api, json={"submit_intent": "later"})).raise_for_status()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("quote_change,task_change", [
+    (None, {}),
+    ({"dispatch_state": "click_attempted"}, {}), ({"dispatch_state": "click_returned"}, {}),
+    ({"dispatch_state": "click_guard_blocked"}, {}), ({"dispatch_state": None}, {}),
+    ({"sku": "920000000002"}, {}), ({"periods": 1}, {}), ({"fee_cents": 1}, {}),
+    ({"total": 150, "installments": [50, 50, 50]}, {}), ({"installments": [31, 30, 30]}, {}),
+    ({}, {"submission_order_id": "830000000002"}), ({}, {"payment_order_id": "830000000002"}),
+    ({}, {"payment_entered_at": "2026-12-04T14:30:30+08:00"}),
+    ({}, {"result": {"outcome": "created", "order_id": "830000000002"}}),
+    ({}, {"status": Status.VERIFYING}),
+])
+async def test_rearm_rejects_dispatched_uncertain_or_conflicting_attempts(tmp_path, monkeypatch, quote_change, task_change):
+    async with service(tmp_path, monkeypatch) as (app, adapter, client):
+        await login(app, client)
+        store = app.state.store
+        url, key, quote, file = prepared(store, tmp_path)
+        if quote_change is None:
+            file.unlink()
+        else:
+            file.write_text(json.dumps(quote | quote_change), encoding="utf-8")
+        if task_change:
+            store.update(key, **task_change)
+        api = url + "/rearm-unsubmitted"
+        assert not (await client.get(api)).json()["eligible"]
+        assert (await client.post(api, json={"submit_intent": quote["intent"]})).status_code == 409
+        assert store.get(key)["submit_intent"] == quote["intent"] and adapter.preparations == 0
+        assert not store.db.execute("SELECT count(*) FROM task_resets").fetchone()[0]
+        store.delete(key)
+        assert (await client.post(api, json={"submit_intent": quote["intent"]})).status_code == 404

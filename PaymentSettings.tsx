@@ -2,6 +2,32 @@ import { useEffect, useState } from 'react';
 
 const periodsOptions = [1, 3, 6, 12, 24];
 
+type RearmCandidate = {
+  id: string; updated_at: string; submit_intent: string | null; status: string;
+  config: {baitiao_periods?: number | null}; submission_order_id?: string | null;
+  result: {outcome: string; order_id?: string | null} | null;
+};
+
+export function useCanRearm(task?: RearmCandidate) {
+  const [approved, setApproved] = useState('');
+  const id = task?.id;
+  const version = task?.config.baitiao_periods && task.submit_intent && !task.submission_order_id &&
+    !task.result?.order_id && task.result?.outcome !== 'created' &&
+    ['waiting_human', 'failed', 'interrupted', 'stopped'].includes(task.status)
+    ? JSON.stringify([id, task.submit_intent, task.updated_at]) : '';
+  useEffect(() => {
+    setApproved('');
+    if (!version || !id) return;
+    const controller = new AbortController();
+    fetch(`/api/tasks/${encodeURIComponent(id)}/rearm-unsubmitted`, {signal: controller.signal, credentials: 'same-origin'})
+      .then(async response => response.ok && (await response.json()).eligible === true)
+      .then(ok => { if (ok && !controller.signal.aborted) setApproved(version); })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [id, version]);
+  return Boolean(version) && approved === version;
+}
+
 export function creditReconcileOnly(task: {config: {baitiao_periods?: number | null}; submit_intent?: string | null}) {
   return task.config.baitiao_periods != null && Boolean(task.submit_intent);
 }

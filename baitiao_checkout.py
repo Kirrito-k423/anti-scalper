@@ -27,6 +27,7 @@ GUARD_REASONS = {
     "window": "场次时间已变化", "button": "按钮已替换、隐藏或禁用", "label": "提交按钮文字已变化",
     "dialog": "京东已显示弹窗", "offer": "付款方式或白条报价已变化", "checkout": "结算内容已变化",
     "sku_handler": "商品详情入口已重绘", "stopped": "任务已停止",
+    "sku_row": "已核对的商品行、规格或图片已变化",
 }
 AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?"
 METHOD_NAME = re.compile(r"^\s*(?:京东白条|白条支付)(?:\s|国家贴息|$)")
@@ -61,6 +62,32 @@ _READ_OFFER = r"""() => {
     "METHOD_PATTERN", json.dumps(METHOD_NAME.pattern)
 )
 
+# For JD's clickable product titles the committed popup URL identifies the SKU.
+# Bind that observation to the rendered product row across the detail check.
+_SKU_ROW = r"""() => {
+  const rows = () => [...document.querySelectorAll('.sku-item')];
+  const visible = n => !!n && !!n.getClientRects().length && getComputedStyle(n).visibility === 'visible';
+  const titleSelector = '[class^="title-"] [class^="ellipsis-"]';
+  const row = rows()[0];
+  if (rows().length !== 1 || !visible(row)) return null;
+  const titles = () => [...row.querySelectorAll(titleSelector)];
+  const title = titles()[0];
+  const contents = () => {
+    const images = [...row.querySelectorAll('img')].filter(visible);
+    const specs = [...row.querySelectorAll('[class^="sku-"]')].flatMap(group =>
+      [...group.querySelectorAll('span')].filter(visible).map(el => el.innerText.trim()).filter(Boolean));
+    if (images.length !== 1 || !specs.length) return null;
+    const img = images[0];
+    const src = img.currentSrc || img.src;
+    if (!/^https:\/\//i.test(src)) return null;
+    return JSON.stringify([row.innerText, specs, src, img.getAttribute('src'), img.getAttribute('srcset')]);
+  };
+  const initial = contents();
+  if (!initial || titles().length !== 1 || !visible(title) || !title.innerText.trim()) return null;
+  return () => rows().length === 1 && rows()[0] === row && visible(row) &&
+     titles().length === 1 && titles()[0] === title && visible(title) && contents() === initial;
+}"""
+
 # At actual event delivery a page can have rerendered after Playwright's last
 # actionability check. This listener may cancel a changed action; it never
 # creates a click, submits a form or changes the platform's handlers.
@@ -76,7 +103,10 @@ _CLICK_GUARD = r"""(button, [checkedOrder, checkedOffer, windowStart, windowEnd]
     if (!['打白条','提交订单'].includes(initialLabel) || button.innerText.trim()!==initialLabel) return 'label';
     if ([...document.querySelectorAll('[role="dialog"],[aria-modal="true"]')].some(rendered)) return 'dialog';
     if (JSON.stringify(readOffer())!==offerJSON) return 'offer';
-    if (!matchesCheckedOrder(checkedOrder,true)) return matchesCheckedOrder(checkedOrder,false) ? 'sku_handler' : 'checkout';
+    if (!matchesCheckedOrder(checkedOrder,false)) return 'checkout';
+    if (checkedOrder.creditSkuRow) {
+      if (!checkedOrder.creditSkuRow()) return 'sku_row';
+    } else if (!matchesCheckedOrder(checkedOrder,true)) return 'sku_handler';
     return null;
   };
   const guard = e => {
@@ -394,17 +424,17 @@ class BaitiaoJDAdapter(PaymentMenuJDAdapter):
         await action.click(trial=True, timeout=2500)
         self._submit_stage = "核对按钮就绪后的结算内容"
         proof = self.checkout_proof
-        if proof is not None and not await proof.matches(config):
-            # A focus/scroll render can replace the product title's navigation
-            # callback while every displayed business value is identical.
-            if not await proof.matches(config, check_handlers=False):
-                raise NeedsHuman("提交前商品、数量、收货地址或支付方式已变更。")
+        if proof is None or not await proof.matches(config, check_handlers=False):
+            raise NeedsHuman("提交前商品、数量、收货地址或支付方式已变更。")
+        modern = await self.page.locator(".sku-item").count()
+        if modern:
+            proof = await self._verify_final_product(config)
+        elif not await proof.matches(config):
             refreshed = await self.read_checkout(config)
-            await self.check_manual_payment()
             if refreshed.total_cents != self._quote.total:
                 raise NeedsHuman("重读后的结算金额与白条报价不一致。")
             proof = self.checkout_proof
-        if proof is None or not await proof.matches(config):
+        if proof is None or not await proof.matches(config, check_handlers=False):
             raise NeedsHuman("提交前商品、数量、收货地址或支付方式已变更。")
         button = await action.element_handle(timeout=1000)
         if button is None:
@@ -440,6 +470,39 @@ class BaitiaoJDAdapter(PaymentMenuJDAdapter):
                 await button.dispose()
             except BrowserError:
                 pass
+
+    async def _verify_final_product(self, config):
+        # Re-open the public product detail after the final actionability trial.
+        # Only a strong row snapshot with an exact official destination can
+        # replace the upstream check on the identity of the React callback.
+        row = await self.page.evaluate_handle(_SKU_ROW)
+        popups = []
+
+        def listen(popup):
+            popups.append(popup)
+
+        self.page.on("popup", listen)
+        try:
+            checked = await self.read_checkout(config)
+            if checked.total_cents != self._quote.total:
+                raise NeedsHuman("重读后的结算金额与白条报价不一致。")
+            proof = self.checkout_proof
+            if await row.evaluate("matches => matches !== null"):
+                if len(popups) != 1:
+                    raise NeedsHuman("本次结算未打开唯一的商品详情。")
+                url = urlsplit(popups[0].url)
+                if (url.scheme, url.netloc, url.path) != ("https", "item.jd.com", f"/{config.product.sku}.html"):
+                    raise NeedsHuman("当前商品详情与目标 SKU 不一致。")
+                if not await proof.handle.evaluate("""(p, matches) => {
+                    if (!matches()) return false;
+                    p.creditSkuRow = matches;
+                    return true;
+                }""", row):
+                    raise NeedsHuman("查看商品详情期间商品行、规格或图片已变化。")
+            return proof
+        finally:
+            self.page.remove_listener("popup", listen)
+            await row.dispose()
 
     async def _dispatch_baitiao(self, config, button, guard, end):
         self._submit_stage = "点击前复核白条方案、页面和执行时间"

@@ -52,6 +52,8 @@ async def flow(tmp_path):
                     content_type="text/html; charset=utf-8",
                     body=cart if route.request.url == CART else content["checkout"],
                 )
+            elif route.request.url in (f"https://item.jd.com/{SKU}.html", "https://item.jd.com/100000000000.html"):
+                await route.fulfill(content_type="text/html", body="Local product detail")
             else:
                 await route.abort()
 
@@ -207,6 +209,48 @@ async def test_trial_rerender_refreshes_unchanged_fields_once(flow, monkeypatch,
         assert await page.evaluate("window.submits") == 1
         assert json.loads(adapter._receipt_path().read_text())["dispatch_state"] == "click_returned"
     assert len(trials) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["same", "other-destination", "spec", "photo", "row", "second-row"])
+async def test_repeated_sku_callback_rerender_uses_verified_product_row(flow, change):
+    adapter, cfg, page, content = flow
+    before = CHECKOUT.index('<div data-testid="checkout-goods">')
+    after = CHECKOUT.index('<div data-testid="shipping-address">')
+    row = """<div class="sku-item"><div class="title-sample"><span class="ellipsis-sample">样例水</span></div>
+      <div class="sku-sample"><span>500 毫升</span></div><img src="https://images.example.invalid/item.jpg" width="24" height="24">
+      <span data-testid="quantity">1</span></div>"""
+    content["checkout"] = CHECKOUT[:before] + row + CHECKOUT[after:] + """
+      <script>
+        window.detailSku = '123456789012'; window.opens = 0;
+        function render() {
+          const destination = 'https://item.jd.com/' + window.detailSku + '.html';
+          document.querySelector('.ellipsis-sample').onclick = () => {window.opens++; window.open(destination)};
+        }
+        render(); setInterval(render, 8);
+        document.querySelector('.btn-primary').addEventListener('pointerdown', render);
+      </script>"""
+    await adapter.checkout(cfg)
+    if change == "other-destination":
+        await page.evaluate("detailSku='100000000000'; render()")
+    elif change != "same":
+        update = {
+            "spec": "document.querySelector('.sku-sample span').textContent='1 升'",
+            "photo": "document.querySelector('.sku-item img').src='https://images.example.invalid/other.jpg'",
+            "row": "r.replaceWith(r.cloneNode(true))",
+            "second-row": "r.after(r.cloneNode(true))",
+        }[change]
+        await page.evaluate("document.querySelector('.btn-primary').addEventListener('pointerdown',()=>{"
+                            "const r=document.querySelector('.sku-item');" + update + "},{once:true})")
+    if change == "same":
+        observed = await page.evaluate("window.opens")
+        await adapter.submit(cfg)
+        assert await page.evaluate("window.opens") > observed
+        assert await page.evaluate("window.submits") == 1
+    else:
+        with pytest.raises(NeedsHuman):
+            await adapter.submit(cfg)
+        assert await page.evaluate("window.submits") == 0
 
 
 @pytest.mark.asyncio

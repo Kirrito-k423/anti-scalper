@@ -20,7 +20,7 @@ OVERLAY_FILES = ("TaskTimingChart.tsx", "task_timing.css", "PaymentSettings.tsx"
 DETAIL_ANCHOR = '<div className="detail-actions">'
 DETAIL_COMPONENT = '<TaskTimingChart key={selected.id} taskId={selected.id} taskStatus={selected.status} />'
 COMPONENT_IMPORT = "import TaskTimingChart from './TaskTimingChart';"
-PAYMENT_IMPORT = "import { PaymentSettings, useTaskPayment, paymentLabel, creditOrderLabel, creditReconcileOnly } from './PaymentSettings';"
+PAYMENT_IMPORT = "import { PaymentSettings, useTaskPayment, useCanRearm, paymentLabel, creditOrderLabel, creditReconcileOnly } from './PaymentSettings';"
 # Small anchors pin the integration to the exact upstream React source. Each
 # replacement must match once so a changed upstream cannot silently drop a field.
 PAYMENT_PATCHES = (
@@ -71,7 +71,22 @@ PAYMENT_PATCHES = (
   const closeRef = useRef(onClose);
   closeRef.current = onClose;"""),
     ("if (e.key === 'Escape') onClose();", "if (e.key === 'Escape') closeRef.current();"),
-    ("</button> : selected.status !== 'succeeded' && <button", """</button> : expired(selected, clock) ?
+    ("  if (booting) return", """  const canRearm = useCanRearm(authenticated && !archiveTarget ? overview?.tasks.find(t => t.id === detailId) : undefined);
+  const continueUnsubmitted = async (task: Task) => {
+    setPending(task.id);
+    try {
+      const draft = await api<Task>(`/tasks/${task.id}/rearm-unsubmitted`, 'POST', {submit_intent: task.submit_intent});
+      setDetailId(null);
+      setEditing(draft);
+      setModal('create');
+      void load();
+    } catch (e) { setNotice((e as Error).message); void load(); }
+    finally { setPending(''); }
+  };
+  if (booting) return"""),
+    ("</button> : selected.status !== 'succeeded' && <button", """</button> : canRearm ?
+      <button className="button primary" disabled={pending === selected.id || !!overview?.busy_task} onClick={() => void continueUnsubmitted(selected)}>
+        <Settings2 size={15} />继续未提交的任务</button> : expired(selected, clock) ?
       <button className="button primary" onClick={() => {setEditing(selected); setDetailId(null); setModal('create');}}>
         <Settings2 size={15} />修改场次</button> : selected.status !== 'succeeded' && <button"""),
     ("{!active.has(selected.status) && !selected.submit_intent && <button", "{!expired(selected, clock) && !active.has(selected.status) && !selected.submit_intent && <button"),
@@ -94,7 +109,7 @@ PAYMENT_PATCHES = (
     (" && !selected.submission_order_id && !selected.result?.order_id", " && !creditReconcileOnly(selected) && !selected.submission_order_id && !selected.result?.order_id"),
     ('{resetTarget && <Modal title="重置到抢购前"', '{resetTarget && !creditReconcileOnly(tasks.find(task => task.id === resetTarget.id) ?? resetTarget) && <Modal title="重置到抢购前"'),
     ("该任务已有提交记录，恢复时仅查询订单。请核对京东订单列表后再安排新的购买任务。",
-     "{creditReconcileOnly(selected) ? '恢复时，工作台会再次查询本次白条订单。' : '该任务已有提交记录，恢复时仅查询订单。请核对京东订单列表后再安排新的购买任务。'}"),
+     "{canRearm ? '提交按钮尚未点击，可以保留原配置修改场次。' : creditReconcileOnly(selected) ? '恢复时，工作台会再次查询本次白条订单。' : '该任务已有提交记录，恢复时仅查询订单。请核对京东订单列表后再安排新的购买任务。'}"),
     ('{selected.result.payment_entered &&',
      '''{selected.config.baitiao_periods != null ? <>{selected.result.outcome !== 'created' && selected.result.order_id && <p>{selected.result.message}</p>}{selected.result.settlement_state === 'paid_verified' && selected.result.merchant_paid_at && <p>京东付款时间 {stamp(selected.result.merchant_paid_at, true)}（北京时间）</p>}</> : <>{selected.result.payment_entered &&'''),
     ('支付页退出状态需人工核对。</p>}', '支付页退出状态需人工核对。</p>}</>}'),

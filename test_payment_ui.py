@@ -26,6 +26,8 @@ def test_payment_form_in_built_workbench():
     deletes = []
     archived = []
     delete_errors = []
+    can_rearm = False
+    rearm_requests = []
     hold_overview = False
     pending_overviews = []
     blocked_hosts = []
@@ -50,6 +52,15 @@ def test_payment_form_in_built_workbench():
         if path == "/api/tasks/fixture-task/restore" and req.method == "POST":
             archived.clear()
             return route.fulfill(json=task)
+        if path == "/api/tasks/fixture-task/rearm-unsubmitted":
+            if req.method == "GET":
+                return route.fulfill(json={"eligible": can_rearm})
+            if req.method == "POST":
+                rearm_requests.append(req.post_data_json)
+                if not can_rearm or req.post_data_json != {"submit_intent": task["submit_intent"]}:
+                    return route.fulfill(status=409, json={"detail": "提交记录已变更"})
+                task.update(submit_intent=None, result=None, status="draft")
+                return route.fulfill(json=task)
         if path == "/api/tasks/fixture-task" and req.method == "DELETE":
             deletes.append(url.query)
             if delete_errors:
@@ -195,7 +206,9 @@ def test_payment_form_in_built_workbench():
         task["result"] = {"outcome": "unknown", "message": "结果未确认"}
         task["submit_intent"] = "unconfirmed-fixture"
         page.reload()
-        details().get_by_role("button", name="删除任务", exact=True).click()
+        detail = details()
+        expect(detail.get_by_role("button", name="继续未提交的任务")).to_have_count(0)
+        detail.get_by_role("button", name="删除任务", exact=True).click()
         confirm_delete = page.get_by_role("dialog", name="删除这条任务？")
         expect(confirm_delete.get_by_text("启用新的同款任务可能会再买一份", exact=False)).to_be_visible()
         expect(page.get_by_role("dialog")).to_have_count(1)
@@ -230,6 +243,30 @@ def test_payment_form_in_built_workbench():
             route.fulfill(json=stale)
         expect(page.get_by_role("heading", name="下一件心仪好物，从这里开始")).to_be_visible()
         assert deletes == ["release_attempt=true"] * 3
+        # A backend-proven pre-click failure may reuse the same task. No purchase starts on restore.
+        archived.clear()
+        support[:] = [1, 3, 6, 12, 24]
+        task["config"] = dict(base_config, baitiao_periods=1)
+        task.update(status="waiting_human", submit_intent="prepared-only",
+                    result={"outcome": "unknown", "message": "尚未点击"})
+        can_rearm = True
+        page.reload()
+        detail = details()
+        rearm_button = detail.get_by_role("button", name="继续未提交的任务")
+        expect(rearm_button).to_be_visible()
+        expect(detail.get_by_role("button", name="仅核验订单")).to_have_count(0)
+        # A later attempt with the same task ID rejects a stale button.
+        task["submit_intent"] = "replacement-intent"
+        rearm_button.click()
+        expect(page.get_by_text("提交记录已变更", exact=True)).to_be_visible()
+        rearm_button.click()
+        expect(plan).to_have_value("1")
+        expect(page.locator("#address")).to_have_value(base_config["address_hint"])
+        assert rearm_requests == [{"submit_intent": "prepared-only"}, {"submit_intent": "replacement-intent"}]
+        page.locator("#sale-time").fill(scheduled.strftime("%Y-%m-%dT%H:%M"))
+        page.get_by_role("button", name="保存任务").click()
+        expect(plan).to_have_count(0)
+        assert writes[-1][0] == "PUT"
         # Expired drafts should open scheduling instead of submitting an expired task to the API.
         archived.clear()
         task.update(status="draft", submit_intent=None, result=None)
