@@ -191,4 +191,6 @@ def create_checkout_app(data, adapter_factory=None):
     routes.append(mount)
     from credit_followup import install_credit_followup
     install_credit_followup(app, make_adapter)
+    from task_archive import install_task_archive
+    install_task_archive(app)
     return app

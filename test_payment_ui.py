@@ -23,6 +23,11 @@ def test_payment_form_in_built_workbench():
     account = {"browser_open": False, "logged_in": False}
     support = [1, 3, 6, 12, 24]
     writes = []
+    deletes = []
+    archived = []
+    delete_errors = []
+    hold_overview = False
+    pending_overviews = []
     blocked_hosts = []
     origin = "http://checkout-ui.invalid"
 
@@ -34,8 +39,23 @@ def test_payment_form_in_built_workbench():
             return route.abort("blockedbyclient")
         path = url.path
         if path == "/api/overview":
-            return route.fulfill(json={"tasks": [task], "events": [], "account": account, "lan_urls": [],
-                                       "busy_task": None, "server_time": now.isoformat()})
+            snapshot = {"tasks": [] if archived else [task], "events": [], "account": account, "lan_urls": [],
+                        "busy_task": None, "server_time": now.isoformat()}
+            if hold_overview:
+                pending_overviews.append((route, snapshot))
+                return
+            return route.fulfill(json=snapshot)
+        if path == "/api/tasks" and url.query == "deleted=true":
+            return route.fulfill(json=archived)
+        if path == "/api/tasks/fixture-task/restore" and req.method == "POST":
+            archived.clear()
+            return route.fulfill(json=task)
+        if path == "/api/tasks/fixture-task" and req.method == "DELETE":
+            deletes.append(url.query)
+            if delete_errors:
+                return route.fulfill(status=409, json={"detail": delete_errors.pop()})
+            archived.append(task)
+            return route.fulfill(json={"ok": True, "released": url.query == "release_attempt=true"})
         if path == "/api/account/status":
             return route.fulfill(json=account)
         if path == "/api/payment-options":
@@ -170,5 +190,58 @@ def test_payment_form_in_built_workbench():
             result = details().locator(".order-result")
             expect(result.locator("strong")).to_have_text("订单结果未确认")
             expect(result.get_by_text(message, exact=True)).to_be_visible()
+        # An uncertain submission can be archived from both detail and list without starting a purchase.
+        task["submission_order_id"] = None
+        task["result"] = {"outcome": "unknown", "message": "结果未确认"}
+        task["submit_intent"] = "unconfirmed-fixture"
+        page.reload()
+        details().get_by_role("button", name="删除任务", exact=True).click()
+        confirm_delete = page.get_by_role("dialog", name="删除这条任务？")
+        expect(confirm_delete.get_by_text("启用新的同款任务可能会再买一份", exact=False)).to_be_visible()
+        expect(page.get_by_role("dialog")).to_have_count(1)
+        page.keyboard.press("Escape")
+        detail = page.get_by_role("dialog", name="任务详情")
+        expect(detail).to_be_visible()
+        assert not deletes
+        detail.get_by_role("button", name="删除任务", exact=True).click()
+        delete_errors.append("任务状态已更新，请重试")
+        confirm_delete.get_by_role("button", name="确认删除").click()
+        expect(confirm_delete.get_by_role("alert")).to_have_text("任务状态已更新，请重试")
+        confirm_delete.get_by_role("button", name="确认删除").click()
+        expect(page.get_by_role("dialog")).to_have_count(0)
+        expect(page.get_by_role("button", name="查看任务 " + product["sku"])).to_have_count(0)
+        page.get_by_role("button", name="已删除任务", exact=True).click()
+        deleted_dialog = page.get_by_role("dialog", name="已删除任务")
+        expect(deleted_dialog.get_by_text(product["title"])).to_be_visible()
+        deleted_dialog.get_by_role("button", name="恢复到列表").click()
+        expect(deleted_dialog.get_by_text("没有已删除任务。")).to_be_visible()
+        deleted_dialog.get_by_role("button", name="关闭对话框").click()
+        # A refresh begun before deletion must not resurrect the stale list when its response arrives.
+        hold_overview = True
+        with page.expect_request("**/api/overview"):
+            page.get_by_role("button", name="刷新任务").click()
+        page.get_by_role("button", name="删除任务 " + product["sku"], exact=True).click()
+        page.get_by_role("dialog", name="删除这条任务？").get_by_role("button", name="确认删除").click()
+        expect(page.get_by_role("button", name="查看任务 " + product["sku"])).to_have_count(0)
+        hold_overview = False
+        assert len(pending_overviews) == 1
+        route, stale = pending_overviews.pop()
+        with page.expect_response("**/api/overview"):
+            route.fulfill(json=stale)
+        expect(page.get_by_role("heading", name="下一件心仪好物，从这里开始")).to_be_visible()
+        assert deletes == ["release_attempt=true"] * 3
+        # Expired drafts should open scheduling instead of submitting an expired task to the API.
+        archived.clear()
+        task.update(status="draft", submit_intent=None, result=None)
+        task["config"]["scheduled_at"] = (now - timedelta(minutes=10)).isoformat()
+        page.reload()
+        detail = details()
+        expect(detail.get_by_role("button", name="启用任务")).to_have_count(0)
+        detail.get_by_role("button", name="修改场次").click()
+        expect(page.locator("#sale-time")).to_be_visible()
+        page.get_by_role("button", name="关闭对话框").click()
+        page.get_by_role("button", name="删除任务 " + product["sku"], exact=True).click()
+        expect(page.get_by_role("button", name="查看任务 " + product["sku"])).to_have_count(0)
+        assert deletes[-1] == ""
         assert not blocked_hosts
         browser.close()

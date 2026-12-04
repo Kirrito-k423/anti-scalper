@@ -17,6 +17,7 @@ FILES = (
     "test_baitiao_config.py", "test_baitiao_checkout.py", "test_payment_ui.py",
     "order_history.py", "test_order_history.py",
     "credit_reconcile.py", "test_credit_reconcile.py", "credit_followup.py", "test_credit_followup.py",
+    "task_archive.py", "test_task_archive.py",
     "performance.html", "test_checkout_e2e.py", "e2e-sample.json", "package_local.py",
 )
 

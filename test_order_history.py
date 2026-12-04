@@ -121,6 +121,27 @@ async def test_existing_unpaid_child_order_blocks_repeat(history):
 
 
 @pytest.mark.asyncio
+async def test_unpaid_order_including_target_among_other_products_blocks_repeat(history):
+    adapter, config, content = history
+    additional_item = f'<a href="https://item.jd.com/{TARGET}.html">第二件商品</a>'
+    content["html"] = card(ORDINARY_LABEL, ORDINARY, OTHER, "待付款", extra=additional_item)
+    with pytest.raises(NeedsHuman, match="已有该商品的待付款订单"):
+        await adapter.baseline(config)
+    content["html"] = card(ORDINARY_LABEL, ORDINARY, OTHER, "已完成", extra=additional_item)
+    assert await adapter.baseline(config) == [ORDINARY]
+
+
+@pytest.mark.asyncio
+async def test_unpaid_order_with_unidentified_products_still_blocks(history):
+    adapter, config, content = history
+    content["html"] = card(ORDINARY_LABEL, ORDINARY, "unknown", "待付款")
+    with pytest.raises(NeedsHuman, match="无法确认其商品"):
+        await adapter.baseline(config)
+    content["html"] = card(ORDINARY_LABEL, ORDINARY, OTHER, "待付款")
+    assert await adapter.baseline(config) == [ORDINARY]
+
+
+@pytest.mark.asyncio
 async def test_children_of_another_group_do_not_complete_a_partially_loaded_split(history):
     adapter, config, content = history
     incomplete_group = f'<section>{banner(OTHER_PARENT)}<div></div></section>'

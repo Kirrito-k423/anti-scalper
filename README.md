@@ -19,6 +19,8 @@
 
 提交后工作台自动读取京东订单列表和详情。即使提交回执丢失，也会根据提交前的订单记录、创建时间、商品、数量和准确金额寻找新增订单，再核对详情中的白条渠道。任务详情分别显示订单已生成、京东待付款或已支付。已有提交记录的任务只查询原订单。
 
+收不到订单号时，可以在任务详情选择「删除任务」并确认归档。工作台会把旧任务移到「已删除任务」，保留原提交记录。此后可以另行启用同款的新任务。如果京东延迟显示旧订单，两次购买都有可能成交。
+
 「不分期 · 0 服务费」只适用于不分期方案。如果 12 期方案标着「含服务费 ¥0.08/期」，选择 12 期的任务会暂停，即使同页显示「国家贴息」或其他优惠。服务费只在提交后的收银台可见时，免息条件任务也会暂停。[京东白条免息说明](https://help.jd.com/user/issue/201-4370.html)
 
 ## 读取一次购买的耗时
@@ -40,7 +42,7 @@
 在 macOS 上安装 Go、Python 3 和 Apple 命令行开发工具，在项目根目录执行以下命令。构建器生成 Windows x64 和 macOS Universal 两份压缩包。
 
 ```sh
-python3 build_desktop.py --version v0.4.0 --target all --output-dir dist/release
+python3 build_desktop.py --version v0.4.1 --target all --output-dir dist/release
 ```
 
 两个平台的原生验证覆盖启动器自检、本地服务和模拟购买。[GitHub Actions](https://github.com/Kirrito-k423/anti-scalper/actions)

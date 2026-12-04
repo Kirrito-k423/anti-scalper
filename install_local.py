@@ -24,6 +24,57 @@ PAYMENT_IMPORT = "import { PaymentSettings, useTaskPayment, paymentLabel, credit
 # Small anchors pin the integration to the exact upstream React source. Each
 # replacement must match once so a changed upstream cannot silently drop a field.
 PAYMENT_PATCHES = (
+    ("  const [deletedTasks, setDeletedTasks]", """  const [archiveTarget, setArchiveTarget] = useState<Task | null>(null);
+  const [archiveError, setArchiveError] = useState('');
+  const overviewVersion = useRef(0);
+  const [deletedTasks, setDeletedTasks]"""),
+    ("      const data = await api<Overview>('/overview');", """      const version = ++overviewVersion.current;
+      const data = await api<Overview>('/overview');
+      if (version !== overviewVersion.current) return;"""),
+    ("        const message = JSON.parse(event.data);", """        const message = JSON.parse(event.data);
+        if (message.type === 'deleted') ++overviewVersion.current;"""),
+    ("  const remove = async (task: Task) => {", """  const remove = async (task: Task, releaseAttempt = false) => {
+    if (!releaseAttempt && task.submit_intent && !task.result?.order_id && !task.submission_order_id &&
+        (!task.result || task.result.outcome === 'unknown')) {
+      setArchiveError('');
+      setArchiveTarget(task);
+      return;
+    }"""),
+    ("""    try { await api(`/tasks/${task.id}`, 'DELETE'); setDetailId(null); await load(); setNotice('任务已删除，可在已删除任务中恢复；京东订单不受影响。'); }
+    catch (e) { setNotice((e as Error).message); }""", """    setArchiveError('');
+    try {
+      const result = await api<{released?: boolean}>(`/tasks/${task.id}${releaseAttempt ? '?release_attempt=true' : ''}`, 'DELETE');
+      ++overviewVersion.current;
+      setOverview(previous => previous && ({
+        ...previous, tasks: previous.tasks.filter(t => t.id !== task.id),
+        events: previous.events.filter(e => e.task_id !== task.id),
+        busy_task: previous.busy_task === task.id ? null : previous.busy_task,
+      }));
+      setDetailId(null); setArchiveTarget(null);
+      setNotice(result.released ? '旧任务已归档并解除本次提交对同款任务的限制。' : '任务已移入已删除任务，京东订单记录保留。');
+    } catch (e) {
+      if (releaseAttempt) setArchiveError((e as Error).message);
+      else setNotice((e as Error).message);
+    }"""),
+    ('{selected && <Modal title="任务详情"', '''{archiveTarget && <Modal title="删除这条任务？" subtitle={archiveTarget.config.product.title}
+      onClose={() => { if (pending !== archiveTarget.id) setArchiveTarget(null); }}>
+      <p>工作台尚未确认京东是否生成订单。删除后将停止这条任务，移入“已删除任务”并保留原提交记录。</p>
+      <p>如果原单稍后生成，启用新的同款任务可能会再买一份。</p>
+      {archiveError && <p className="form-error" role="alert">{archiveError}</p>}
+      <div className="form-actions"><button className="button secondary" disabled={pending === archiveTarget.id}
+        onClick={() => setArchiveTarget(null)}>取消</button>
+        <button className="button primary" disabled={pending === archiveTarget.id}
+          onClick={() => void remove(archiveTarget, true)}>{pending === archiveTarget.id ? '正在删除…' : '确认删除'}</button></div>
+    </Modal>}
+    {selected && !archiveTarget && <Modal title="任务详情"'''),
+    ("  const ref = useRef<HTMLDivElement>(null);", """  const ref = useRef<HTMLDivElement>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;"""),
+    ("if (e.key === 'Escape') onClose();", "if (e.key === 'Escape') closeRef.current();"),
+    ("</button> : selected.status !== 'succeeded' && <button", """</button> : expired(selected, clock) ?
+      <button className="button primary" onClick={() => {setEditing(selected); setDetailId(null); setModal('create');}}>
+        <Settings2 size={15} />修改场次</button> : selected.status !== 'succeeded' && <button"""),
+    ("{!active.has(selected.status) && !selected.submit_intent && <button", "{!expired(selected, clock) && !active.has(selected.status) && !selected.submit_intent && <button"),
     ("type Config = { product: Product;", "type Config = { product: Product; baitiao_periods?: number | null;"),
     ("type Order = { outcome:", "type Order = { settlement_state?: string; merchant_paid_at?: string | null; outcome:"),
     ("  const [useApi, setUseApi] = useState(", "  const payment = useTaskPayment(editing?.config.baitiao_periods);\n  const [useApi, setUseApi] = useState("),

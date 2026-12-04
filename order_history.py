@@ -117,6 +117,14 @@ def _order(row):
 
 
 class OrderHistoryJDAdapter(JDAdapter):
+    async def baseline(self, config):
+        orders = await self._orders(config)
+        if any(order["pending"] and config.product.sku in order["skus"] for order in orders):
+            raise NeedsHuman("订单列表已有该商品的待付款订单，请先核对并付款")
+        if any(order["pending"] and not order["skus"] for order in orders):
+            raise NeedsHuman("已有待付款订单但无法确认其商品，请先人工核对订单列表")
+        return [order["id"] for order in orders]
+
     async def _orders(self, config=None, since=None, baseline=None):
         check_access(self.browser)
         context = await self.browser.ensure()
