@@ -1,0 +1,79 @@
+{
+  "source": "local_fixture",
+  "platform": "macOS",
+  "arch": "arm64",
+  "python_version": "3.12.13",
+  "browser": "Chromium",
+  "upstream_commit": "7ce45dad6dac9b82f180da8498d65347661fd907",
+  "observed_at": "2026-12-04T10:24:16.513+08:00",
+  "scheduled_at": "2026-12-04T10:24:11.435532+08:00",
+  "duration_clock": "monotonic",
+  "submitted_orders": 1,
+  "real_payments": 0,
+  "fixture_amount_cents": 300,
+  "after_order": "succeeded",
+  "after_fixture_paid_detail": "paid_verified",
+  "payment_verification": {
+    "without_detail": "rejected",
+    "pending": "rejected",
+    "different_amount": "rejected",
+    "matched_paid_detail": "accepted"
+  },
+  "sale_to_order_ms": 5007.788,
+  "submit_to_order_ms": 307.639,
+  "run_to_order_ms": 7005.227,
+  "submit_to_paid_observation_ms": 377.328,
+  "run_to_paid_observation_ms": 7074.916,
+  "stages": [
+    {
+      "event": "start",
+      "at": "2026-12-04T10:24:09.438142+08:00",
+      "elapsed_ms": 0.0
+    },
+    {
+      "event": "execution_window",
+      "at": "2026-12-04T10:24:15.849400+08:00",
+      "elapsed_ms": 6411.307
+    },
+    {
+      "event": "submit_intent",
+      "at": "2026-12-04T10:24:16.128352+08:00",
+      "elapsed_ms": 6690.262
+    },
+    {
+      "event": "submit_call",
+      "at": "2026-12-04T10:24:16.128368+08:00",
+      "elapsed_ms": 6690.276
+    },
+    {
+      "event": "dispatch_ready",
+      "at": "2026-12-04T10:24:16.135679+08:00",
+      "elapsed_ms": 6697.588
+    },
+    {
+      "event": "submit_returned",
+      "at": "2026-12-04T10:24:16.145281+08:00",
+      "elapsed_ms": 6707.191
+    },
+    {
+      "event": "cashier_entered",
+      "at": "2026-12-04T10:24:16.304830+08:00",
+      "elapsed_ms": 6866.741
+    },
+    {
+      "event": "order_matched",
+      "at": "2026-12-04T10:24:16.443315+08:00",
+      "elapsed_ms": 7005.227
+    },
+    {
+      "event": "final",
+      "at": "2026-12-04T10:24:16.443331+08:00",
+      "elapsed_ms": 7005.242
+    },
+    {
+      "event": "payment_observed",
+      "at": "2026-12-04T10:24:16.513+08:00",
+      "elapsed_ms": 7074.916
+    }
+  ]
+}

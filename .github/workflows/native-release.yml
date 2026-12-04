@@ -1,0 +1,76 @@
+name: Native release verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release tag
+        required: true
+        type: string
+        default: v0.1.0
+      source:
+        description: Verify a new build or the ZIP attached to an existing release
+        required: true
+        type: choice
+        options:
+          - build
+          - published
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            label: Windows x64
+            target: windows
+          - runner: macos-15
+            label: macOS Apple Silicon
+            target: macos
+    env:
+      RELEASE_VERSION: ${{ inputs.version }}
+      RELEASE_TARGET: ${{ matrix.target }}
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - uses: actions/setup-go@v6
+        if: inputs.source == 'build'
+        with:
+          go-version: "1.25"
+          cache: false
+      - name: Build the release archive
+        if: inputs.source == 'build'
+        shell: bash
+        run: python build_desktop.py --version "$RELEASE_VERSION" --target "$RELEASE_TARGET" --output-dir dist/release
+      - name: Retrieve and verify the published asset
+        if: inputs.source == 'published'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/scripts/native_release_smoke.py download
+      - name: Run the native launcher and offline checkout test
+        id: smoke
+        run: python .github/scripts/native_release_smoke.py test
+      - name: Save the tested release archive
+        if: success() && inputs.source == 'build'
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-${{ matrix.target }}
+          path: ${{ steps.smoke.outputs.archive }}
+          if-no-files-found: error
+          compression-level: 0

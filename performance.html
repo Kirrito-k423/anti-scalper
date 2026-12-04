@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>下单性能 · 京东购物工作台</title>
+  <style>
+    :root {
+      font: 15px/1.6 Inter, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: #262934;
+      background: #f6f7f9;
+      --muted: #5c6374;
+      --accent: #5744b7;
+      --border: #dddfe7;
+    }
+    * { box-sizing: border-box; }
+    body, h1, h2, h3, p, dl, dd, ol { margin: 0; }
+    a { color: var(--accent); }
+    button, summary { font: inherit; cursor: pointer; }
+    button, .link-button { border: 1px solid var(--border); border-radius: 8px; padding: 7px 14px; color: var(--accent); background: white; font-weight: 600; }
+    button:hover, .link-button:hover { background: #f4f2ff; }
+    button:disabled { cursor: wait; opacity: .65; }
+    :focus-visible { outline: 3px solid #9685e5; outline-offset: 2px; }
+    [hidden] { display: none !important; }
+    nav { background: white; border-bottom: 1px solid var(--border); }
+    nav div, main { width: min(1040px, 100%); margin: 0 auto; padding-inline: clamp(16px, 4vw, 42px); }
+    nav div { display: flex; align-items: center; gap: 12px; min-height: 56px; font-size: .88rem; }
+    nav a { font-weight: 600; text-decoration: none; }
+    nav span { color: var(--muted); }
+    main { padding-block: clamp(26px, 5vw, 52px); }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    h1 { font-size: clamp(1.65rem, 4vw, 2.25rem); letter-spacing: -.04em; line-height: 1.25; }
+    .intro { margin: 12px 0 24px; color: var(--muted); }
+    .notice { padding: 15px 18px; background: #fff; border: 1px solid var(--border); border-radius: 12px; color: var(--muted); }
+    .notice a { margin-left: 6px; }
+    #runs { display: grid; gap: 16px; }
+    article { min-width: 0; border: 1px solid var(--border); background: #fff; border-radius: 13px; padding: clamp(16px, 3vw, 24px); }
+    .card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 16px; }
+    h2 { font-size: 1.06rem; overflow-wrap: anywhere; }
+    .badge { font-size: .8rem; font-weight: 650; padding: 2px 9px; border-radius: 12px; background: #f2f0fa; color: #52438d; }
+    .origin { margin-left: auto; color: var(--muted); font-size: .82rem; }
+    .metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border-radius: 9px; background: #f7f7fb; padding: 12px 0; }
+    .metrics > div { padding: 0 clamp(10px, 2vw, 22px); border-left: 1px solid #e0e1ea; }
+    .metrics > div:first-child { border: none; }
+    dt, .hint, .event-offset { color: var(--muted); font-size: .84rem; }
+    dd, time, .event-offset { font-variant-numeric: tabular-nums; }
+    .metrics dd { margin-top: 4px; font-size: clamp(1.05rem, 2.2vw, 1.5rem); font-weight: 650; line-height: 1.35; }
+    .hint { margin-top: 8px; }
+    details { margin-top: 14px; border-top: 1px solid var(--border); }
+    summary { color: var(--accent); font-weight: 600; padding-top: 12px; }
+    h3 { font-size: .95rem; margin-top: 18px; margin-bottom: 6px; }
+    .facts { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 8px 22px; }
+    .facts dd { overflow-wrap: anywhere; }
+    .timeline { padding-left: 1.6rem; }
+    .timeline li { padding: 6px 0 6px 4px; }
+    .timeline time, .event-offset { margin-right: 10px; }
+    .event-name { font-weight: 600; overflow-wrap: anywhere; }
+    .actions { border-top: 1px solid var(--border); padding-top: 12px; margin-top: 14px; }
+    .actions button { margin-top: 8px; }
+    .actions p[role=status]:not(:empty) { margin-top: 8px; }
+    @media (max-width: 580px) {
+      .origin { flex-basis: 100%; margin-left: 0; }
+      .metrics { display: block; padding: 3px 12px; }
+      .metrics > div { border: none; border-top: 1px solid #e0e1ea; padding: 8px 0; display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+      .metrics dd { margin: 0; }
+      .facts { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <nav aria-label="页面导航"><div><a href="/">京东购物工作台</a><span aria-hidden="true">/</span><span aria-current="page">下单性能</span></div></nav>
+  <main>
+    <header><h1>下单性能</h1><button id="refresh" type="button">刷新记录</button></header>
+    <p class="intro">订单耗时截至工作台核实本次新订单。付款耗时截至工作台在京东详情页确认同一订单已支付，包含人工支付和核验等待。时间按北京时间显示。</p>
+    <p id="notice" class="notice" role="status">正在读取运行记录…</p>
+    <section id="runs" aria-label="运行记录"></section>
+    <noscript><p>请启用浏览器 JavaScript 以读取运行记录。</p></noscript>
+  </main>
+  <script>
+    "use strict";
+    const list = document.getElementById("runs");
+    const notice = document.getElementById("notice");
+    const refresh = document.getElementById("refresh");
+    const empty = "—";
+    const verifying = new Set();
+    const messages = new Map();
+    let loadSequence = 0;
+    const formatter = new Intl.DateTimeFormat("zh-CN", {
+      timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+      fractionalSecondDigits: 3
+    });
+    const statuses = {
+      draft: "草稿", preparing: "准备中", reserving: "预约中", preparing_cart: "准备购物车",
+      preparing_checkout: "准备结算", scheduled: "已定时", running: "运行中", waiting_human: "待人工处理",
+      submitting: "提交中", entering_payment: "正在进入收银台", locking: "核对订单中",
+      verifying: "核验中", succeeded: "已生成待付款订单", failed: "失败", stopped: "已停止",
+      interrupted: "已中断", paid_verified: "付款已核验", unknown: "结果待核实"
+    };
+    const stages = {
+      start: "运行开始", execution_window: "进入开售窗口", submit_intent: "记录提交意图",
+      submit_call: "提交函数开始", dispatch_ready: "准备派发提交动作", submit_returned: "提交函数返回",
+      submit_exception: "提交函数异常", order_candidate: "收到候选订单号", cashier_entered: "已进入收银台",
+      order_matched: "核实本次新订单", order_matched_on_recovery: "恢复后核实订单", operation_exception: "任务发生异常",
+      final: "运行结束", payment_observed: "观察到同一订单已付款"
+    };
+    function node(tag, value = "", className = "") {
+      const element = document.createElement(tag);
+      element.textContent = value;
+      if (className) element.className = className;
+      return element;
+    }
+    function valueOrDash(value) {
+      return value == null || value === "" ? empty : String(value);
+    }
+    function label(labels, key) {
+      return Object.hasOwn(labels, key) ? labels[key] : valueOrDash(key);
+    }
+    function stamp(value) {
+      if (!value) return empty;
+      const naive = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(value);
+      const date = new Date(naive ? value.replace(" ", "T") + "+08:00" : value);
+      return Number.isFinite(date.getTime()) ? formatter.format(date) : empty;
+    }
+    function elapsed(ms) {
+      if (!Number.isFinite(ms) || ms < 0) return empty;
+      if (ms < 1000) return Number(ms.toFixed(3)) + " 毫秒";
+      if (ms < 60000) return (ms / 1000).toFixed(3) + " 秒";
+      return Math.floor(ms / 60000) + " 分 " + ((ms % 60000) / 1000).toFixed(3) + " 秒";
+    }
+    function fact(container, title, value) {
+      const pair = node("div");
+      pair.append(node("dt", title), node("dd", value));
+      container.append(pair);
+    }
+    function loginLink() {
+      const link = node("a", "返回工作台输入访问码");
+      link.href = "/";
+      return link;
+    }
+    function showNotice(message, login = false) {
+      notice.hidden = false;
+      notice.replaceChildren(document.createTextNode(message));
+      if (login) notice.append(loginLink());
+    }
+    function card(run, expanded) {
+      const id = String(run.run_id);
+      const article = node("article");
+      const head = node("div", "", "card-head");
+      head.append(node("h2", "京东 SKU " + valueOrDash(run.sku)), node("span", label(statuses, run.status), "badge"),
+        node("span", "计划开售  " + stamp(run.scheduled_at), "origin"));
+      const metrics = node("dl", "", "metrics");
+      fact(metrics, "提交至核实新订单", elapsed(run.submit_to_order_ms));
+      fact(metrics, "开售至核实新订单", elapsed(run.sale_to_order_ms));
+      fact(metrics, "提交至观察到已付", elapsed(run.submit_to_paid_ms));
+      article.append(head, metrics);
+
+      const details = node("details");
+      details.dataset.runId = id;
+      details.open = expanded.has(id);
+      details.append(node("summary", "查看阶段与完整时间"));
+      const facts = node("dl", "", "facts");
+      fact(facts, "运行编号", id);
+      fact(facts, "任务编号", valueOrDash(run.task_id));
+      if (run.platform) fact(facts, "运行平台", run.platform);
+      if (run.python_version) fact(facts, "Python 版本", run.python_version);
+      for (const [key, title] of [
+        ["scheduled_at", "计划开售"], ["started_at", "运行开始"], ["submitted_at", "开始提交"],
+        ["order_at", "核实新订单"], ["finished_at", "运行结束"], ["paid_observed_at", "观察到同一订单已付"],
+        ["merchant_paid_at", "京东详情页显示的付款时间"]
+      ]) fact(facts, title, stamp(run[key]));
+      fact(facts, "运行开始至核实订单（含等待开售）", elapsed(run.run_to_order_ms));
+      fact(facts, "运行开始至观察到已付（含人工等待）", elapsed(run.run_to_paid_ms));
+      fact(facts, "付款耗时计时依据", label({monotonic: "同进程单调时钟"}, run.paid_duration_clock));
+      const recovered = (run.events || []).some(stage => stage.event === "order_matched_on_recovery");
+      details.append(node("h3", "运行时间"), facts, node("h3", "阶段记录"),
+        node("p", "各阶段显示北京时间，以及从本次运行开始累计的耗时。", "hint"));
+      if (recovered) details.append(node("p", "本次在恢复后核实订单。缺少连续计时的数据以 — 显示。", "hint"));
+      const timeline = node("ol", "", "timeline");
+      for (const stage of run.events || []) {
+        const item = node("li");
+        const time = node("time", stamp(stage.at));
+        if (stage.at) time.dateTime = stage.at;
+        item.append(node("div", label(stages, stage.event), "event-name"), time,
+          node("span", elapsed(stage.elapsed_ms), "event-offset"));
+        timeline.append(item);
+      }
+      details.append(timeline.childElementCount ? timeline : node("p", "暂无阶段记录", "hint"));
+      article.append(details);
+
+      const pending = verifying.has(id);
+      const result = messages.get(id);
+      if (run.can_verify_payment || result || pending) {
+        const action = node("div", "", "actions");
+        const feedback = node("p");
+        feedback.setAttribute("role", "status");
+        if (run.can_verify_payment) {
+          const button = node("button", pending ? "正在核验…" : "核验付款状态");
+          button.type = "button";
+          button.disabled = pending;
+          button.addEventListener("click", () => verifyPayment(id, button, feedback));
+          action.append(node("p", "先在工作台的独立浏览器中打开同一笔京东订单的详情，再核验付款状态。", "hint"), button);
+        }
+        if (result) {
+          feedback.textContent = result.message;
+          if (result.login) feedback.append(" ", loginLink());
+        }
+        action.append(feedback);
+        article.append(action);
+      }
+      return article;
+    }
+    async function loadRuns() {
+      const seq = ++loadSequence;
+      refresh.disabled = true;
+      refresh.textContent = "刷新中…";
+      try {
+        const response = await fetch("/api/performance", {credentials: "same-origin", cache: "no-store"});
+        if (seq !== loadSequence) return;
+        if (response.status === 401) {
+          list.replaceChildren();
+          messages.clear();
+          showNotice("登录已失效。输入工作台访问码后，请返回此页刷新。", true);
+          return;
+        }
+        if (!response.ok) throw new Error("读取失败（HTTP " + response.status + "）");
+        const data = await response.json();
+        if (seq !== loadSequence) return;
+        if (!Array.isArray(data.runs)) throw new Error("运行记录格式异常");
+        const expanded = new Set(Array.from(list.querySelectorAll("details[open]"), d => d.dataset.runId));
+        list.replaceChildren(...data.runs.map(run => card(run, expanded)));
+        if (data.runs.length) notice.hidden = true;
+        else showNotice("暂无运行记录。在工作台执行一次任务后，可在此查看耗时。");
+      } catch (err) {
+        if (seq === loadSequence) showNotice("无法更新运行记录。" + err.message + "。可点击刷新重试。");
+      } finally {
+        if (seq === loadSequence) {
+          refresh.disabled = false;
+          refresh.textContent = "刷新记录";
+        }
+      }
+    }
+    async function verifyPayment(id, button, feedback) {
+      if (verifying.has(id)) return;
+      verifying.add(id);
+      button.disabled = true;
+      button.textContent = "正在核验…";
+      feedback.textContent = "";
+      try {
+        const response = await fetch("/api/performance/" + encodeURIComponent(id) + "/verify-payment",
+          {method: "POST", credentials: "same-origin", cache: "no-store"});
+        const data = await response.json().catch(() => ({}));
+        const fallback = response.ok ? "核验请求已完成。" : "核验失败（HTTP " + response.status + "）。";
+        const message = typeof data.message === "string" ? data.message :
+          typeof data.detail === "string" ? data.detail : fallback;
+        messages.set(id, {message, login: response.status === 401});
+        feedback.textContent = message;
+        if (response.status === 401) feedback.append(" ", loginLink());
+      } catch {
+        const message = "工作台连接中断，可刷新记录确认核验结果。";
+        messages.set(id, {message});
+        feedback.textContent = message;
+      } finally {
+        verifying.delete(id);
+        button.disabled = false;
+        button.textContent = "核验付款状态";
+        await loadRuns();
+      }
+    }
+    refresh.addEventListener("click", loadRuns);
+    loadRuns();
+  </script>
+</body>
+</html>

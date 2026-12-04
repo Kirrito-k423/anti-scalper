@@ -1,0 +1,9 @@
+.local-data/
+.upstream/
+.venv/
+__pycache__/
+.DS_Store
+dist/
+.pytest_cache/
+RESEARCH.md
+*.log
