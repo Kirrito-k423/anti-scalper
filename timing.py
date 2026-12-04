@@ -34,6 +34,7 @@ _ADAPTER_STAGES = {
     "recheck_checkout": "recheck_checkout", "_read_checkout_fields": "check_fields",
     "_unchecked_checkout": "locate_submit", "ensure_manual_payment": "ensure_manual_payment",
     "check_manual_payment": "check_manual_payment", "enter_payment": "enter_payment",
+    "_visible_terms": "baitiao_terms",
     "lock_order": "lock_order", "exit_payment_dialog": "exit_payment_dialog",
     "verify": "verify", "_orders": "read_orders",
 }

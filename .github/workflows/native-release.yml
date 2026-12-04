@@ -7,7 +7,7 @@ on:
         description: Release tag
         required: true
         type: string
-        default: v0.2.0
+        default: v0.3.0
       source:
         description: Verify a new build or the ZIP attached to an existing release
         required: true

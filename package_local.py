@@ -13,6 +13,8 @@ FILES = (
     "run_local.py", "mac_adapter.py", "verify_mac.py", "test_mac_adapter.py",
     "timing.py", "test_timing.py", "performance.py", "test_performance.py",
     "task_profile.py", "test_task_profile.py", "TaskTimingChart.tsx", "task_timing.css",
+    "PaymentSettings.tsx", "baitiao_config.py", "baitiao_checkout.py", "payment_menu.py",
+    "test_baitiao_config.py", "test_baitiao_checkout.py", "test_payment_ui.py",
     "performance.html", "test_checkout_e2e.py", "e2e-sample.json", "package_local.py",
 )
 

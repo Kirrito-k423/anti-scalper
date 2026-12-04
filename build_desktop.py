@@ -17,7 +17,9 @@ ROOT = Path(__file__).resolve().parent
 PAYLOAD = (
     "install_local.py", "local_platform.py", "mac_adapter.py", "run_local.py",
     "performance.html", "performance.py", "task_profile.py", "timing.py", "test_checkout_e2e.py",
-    "TaskTimingChart.tsx", "task_timing.css",
+    "TaskTimingChart.tsx", "task_timing.css", "PaymentSettings.tsx",
+    "baitiao_config.py", "baitiao_checkout.py", "payment_menu.py", "test_baitiao_config.py",
+    "test_baitiao_checkout.py", "test_payment_ui.py",
 )
 DOCUMENTS = ("LICENSE", "THIRD_PARTY_NOTICES.md", "desktop/START-HERE.md")
 

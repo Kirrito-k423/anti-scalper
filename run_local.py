@@ -41,6 +41,7 @@ def main():
     os.environ["SHOPPING_PORT"] = str(PORT)
     sys.path.insert(0, str(UPSTREAM))
     from assistant import app as upstream_app
+    from baitiao_config import create_checkout_app
     from mac_adapter import install_product_adapter
     from performance import install_performance
     from timing import install_timing
@@ -60,7 +61,7 @@ def main():
         except OSError as exc:
             sys.exit(f"无法打开工作台端口 {PORT}，请检查已有的工作台窗口。系统信息为 {exc}")
         data_dir = ROOT / ".local-data"
-        app = upstream_app.create_app(data=data_dir)
+        app = create_checkout_app(data_dir)
         install_timing(app, data_dir)
         install_performance(app, data_dir)
         print(f"工作台  http://{HOST}:{PORT}/", flush=True)

@@ -16,10 +16,43 @@ from local_platform import DEPENDENCY_ROOT, PIN, ROOT, UPSTREAM, VENV_PYTHON, co
 
 REPOSITORY = "https://github.com/EndermanMY/Shopping_assistant.git"
 OVERLAY_DIR = Path(__file__).resolve().parent
-OVERLAY_FILES = ("TaskTimingChart.tsx", "task_timing.css")
+OVERLAY_FILES = ("TaskTimingChart.tsx", "task_timing.css", "PaymentSettings.tsx")
 DETAIL_ANCHOR = '<div className="detail-actions">'
 DETAIL_COMPONENT = '<TaskTimingChart key={selected.id} taskId={selected.id} taskStatus={selected.status} />'
 COMPONENT_IMPORT = "import TaskTimingChart from './TaskTimingChart';"
+PAYMENT_IMPORT = "import { PaymentSettings, useTaskPayment, paymentLabel, creditOrderLabel, creditReconcileOnly } from './PaymentSettings';"
+# Small anchors pin the integration to the exact upstream React source. Each
+# replacement must match once so a changed upstream cannot silently drop a field.
+PAYMENT_PATCHES = (
+    ("type Config = { product: Product;", "type Config = { product: Product; baitiao_periods?: number | null;"),
+    ("type Order = { outcome:", "type Order = { settlement_state?: string; outcome:"),
+    ("  const [useApi, setUseApi] = useState(", "  const payment = useTaskPayment(editing?.config.baitiao_periods);\n  const [useApi, setUseApi] = useState("),
+    ("if (!product || source !== parsedSource)", "const paymentError = payment.validate(useApi, skipChecks, ignorePrice, cap); if (paymentError) { setError(paymentError); return; } if (!product || source !== parsedSource)"),
+    ("const config: Config = { product, quantity: 1,", "const config: Config = { ...payment.payload, product, quantity: 1,"),
+    ('<div className="form-two"><div><label htmlFor="sale-time">',
+     '<PaymentSettings payment={payment} clearOverrides={() => { setUseApi(false); setSkipChecks(false); setIgnorePrice(false); }} />\n    <div className="form-two"><div><label htmlFor="sale-time">'),
+    ('<label className="reset-confirm" htmlFor="use-api">', '{payment.periods === null && <><label className="reset-confirm" htmlFor="use-api">'),
+    ('<label htmlFor="address">', '</>}\n    <label htmlFor="address">'),
+    ('<div><dt>提交方式</dt>', '<div><dt>付款方式</dt><dd>{paymentLabel(selected.config.baitiao_periods)}</dd></div><div><dt>提交方式</dt>'),
+    ('<strong>{selected.result.outcome', '<strong>{selected.config.baitiao_periods != null ? creditOrderLabel(selected.result) : selected.result.outcome'),
+    ('{labels[selected.status]}', "{selected.config.baitiao_periods != null && selected.status === 'succeeded' ? creditOrderLabel(selected.result) : labels[selected.status]}"),
+    ('"场次已过期" : labels[task.status]', '''"场次已过期" : task.config.baitiao_periods != null && task.status === 'succeeded' ? creditOrderLabel(task.result) : labels[task.status]'''),
+    ('{selected.result && <div className=', '{selected.config.baitiao_periods != null && !creditReconcileOnly(selected) && !selected.result && <p className="field-hint">本任务可在京东点击“打白条”，提交可能立即成交并产生应还账单。如需支付确认，由你本人完成。</p>}{selected.result && <div className='),
+    (" && !task.submission_order_id && !task.result?.order_id", " && !creditReconcileOnly(task) && !task.submission_order_id && !task.result?.order_id"),
+    (" && !selected.submission_order_id && !selected.result?.order_id", " && !creditReconcileOnly(selected) && !selected.submission_order_id && !selected.result?.order_id"),
+    ('{resetTarget && <Modal title="重置到抢购前"', '{resetTarget && !creditReconcileOnly(tasks.find(task => task.id === resetTarget.id) ?? resetTarget) && <Modal title="重置到抢购前"'),
+    ("该任务已有提交记录，恢复时仅查询订单。请核对京东订单列表后再安排新的购买任务。",
+     "{creditReconcileOnly(selected) ? '仅核验，先核对京东订单和白条账单。' : '该任务已有提交记录，恢复时仅查询订单。请核对京东订单列表后再安排新的购买任务。'}"),
+    ('{selected.result.payment_entered &&',
+     '{selected.config.baitiao_periods != null ? <p>请在京东核对同一笔订单的支付状态和白条账单。</p> : <>{selected.result.payment_entered &&'),
+    ('支付页退出状态需人工核对。</p>}', '支付页退出状态需人工核对。</p>}</>}'),
+    ('到点按所选条件策略提交后进入付款界面，锁单并核对订单号。付款由你完成。',
+     "{payment.periods === null ? '到点提交并核对订单号，付款由你完成。' : '到点按选定白条方案提交，提交可能直接记账。'}"),
+    ("本地运行 · 京东优先 · 付款由你完成", "本地运行 · 京东工作台"),
+    ("按所选策略准备结算及页面提交 · 下单成功后由你付款", "按任务配置核对结算、提交订单及付款方式"),
+    ("预约 → 加购 → 提前核对结算 → 到点提交 → 付款界面 → 锁单并显示订单号。", "预约、加购并核对结算，在目标时间按选定的付款方式提交并核验订单。"),
+    ("已下单后请手动付款。", "请在京东核对订单和所选付款方式的状态。"),
+)
 
 
 def run(*args, cwd=ROOT, capture=False):
@@ -69,8 +102,11 @@ def ensure_source():
 
 def frontend_stamp():
     digest = hashlib.sha256()
-    for value in (PIN, DETAIL_ANCHOR, DETAIL_COMPONENT, COMPONENT_IMPORT):
+    for value in (PIN, DETAIL_ANCHOR, DETAIL_COMPONENT, COMPONENT_IMPORT, PAYMENT_IMPORT):
         digest.update(value.encode())
+    for anchor, replacement in PAYMENT_PATCHES:
+        digest.update(anchor.encode())
+        digest.update(replacement.encode())
     for name in OVERLAY_FILES:
         digest.update((OVERLAY_DIR / name).read_bytes())
     return '<meta name="checkout-task-timing" content="' + digest.hexdigest() + '">'
@@ -99,8 +135,12 @@ def build_frontend(npm):
         text = main.read_text(encoding="utf-8")
         if text.count(DETAIL_ANCHOR) != 1:
             raise SystemExit("无法定位固定版本工作台的任务详情组件，已保留已有页面。")
-        main.write_text(COMPONENT_IMPORT + "\n" + text.replace(DETAIL_ANCHOR, DETAIL_COMPONENT + DETAIL_ANCHOR),
-                        encoding="utf-8")
+        text = text.replace(DETAIL_ANCHOR, DETAIL_COMPONENT + DETAIL_ANCHOR)
+        for anchor, replacement in PAYMENT_PATCHES:
+            if text.count(anchor) != 1:
+                raise SystemExit(f"无法定位固定版本工作台中的付款配置片段 {anchor[:42]!r}，已保留已有页面。")
+            text = text.replace(anchor, replacement)
+        main.write_text(f"{COMPONENT_IMPORT}\n{PAYMENT_IMPORT}\n{text}", encoding="utf-8")
         for name in OVERLAY_FILES:
             shutil.copyfile(OVERLAY_DIR / name, stage / "src" / name)
         run(npm, "run", "build", cwd=stage)
