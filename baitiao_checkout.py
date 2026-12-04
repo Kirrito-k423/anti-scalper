@@ -25,7 +25,8 @@ BUTTON = ".payment-action button.btn-primary:visible"
 AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?"
 METHOD_NAME = re.compile(r"^\s*(?:京东白条|白条支付)(?:\s|国家贴息|$)")
 FORBIDDEN = re.compile(
-    r"开通白条|激活白条|立即开通|立即激活|确认借款|同意.{0,12}(?:协议|授权)|组合支付|混合支付|首付(?:款|金额|[：:¥￥0-9])|刷脸验证|人脸识别|短信验证码"
+    r"开通白条|激活白条|立即开通|立即激活|确认借款|立即借款|确认授权|同意.{0,12}(?:协议|授权)|"
+    r"组合支付|混合支付|首付(?:款|金额|[：:¥￥0-9])|刷脸|人脸(?:识别|认证|验证)|短信验证码|支付密码|交易密码"
 )
 
 # Read the selected option, price, fee and independent order summary together.
@@ -61,19 +62,11 @@ _CLICK_GUARD = r"""(button, [checkedOrder, checkedOffer, windowStart, windowEnd]
   const matchesCheckedOrder = CHECKOUT_MATCHES;
   const readOffer = READ_OFFER;
   const rendered = e => !!e.getClientRects().length && getComputedStyle(e).visibility === 'visible';
-  const snapshot = () => {
-    const elements = [...document.querySelectorAll('.payment-channel, .payment-summary-item, .payment-action, .goods-list, .sku-item, [data-testid="checkout-goods"], [data-testid="shipping-address"], [class^="consignee-item-"]')].filter(rendered);
-    const channel = document.querySelector('.payment-channel');
-    return JSON.stringify([location.href, elements.map(e=>e.innerText),
-      [...(channel?.querySelectorAll('input') ?? [])].map(e=>[e.type,e.checked]),
-      [...(channel?.querySelectorAll('[class*="modePayment_main-"]') ?? [])].map(e=>[e.innerText,e.className.includes('highlighting-')]),
-      button.innerText.trim(),button.disabled]);
-  };
-  const initial = snapshot(); let blocked=false;
+  const initialLabel = button.innerText.trim(); let blocked=false;
   const offerJSON = JSON.stringify(checkedOffer);
   const valid = () => Date.now()>=windowStart && Date.now()<windowEnd && button.isConnected && rendered(button) && !button.disabled && JSON.stringify(readOffer())===offerJSON &&
     matchesCheckedOrder(checkedOrder,true) &&
-    ['打白条','提交订单'].includes(button.innerText.trim()) && snapshot()===initial &&
+    ['打白条','提交订单'].includes(initialLabel) && button.innerText.trim()===initialLabel &&
     ![...document.querySelectorAll('[role="dialog"],[aria-modal="true"]')].some(rendered);
   const guard = e => {
     if (!(button.contains(e.target) || (e.type==='submit' && (e.submitter===button || e.target===button.form)))) return;
@@ -321,7 +314,10 @@ class BaitiaoJDAdapter(PaymentMenuJDAdapter):
         intent = self.baitiao_submit_intent() if self.baitiao_submit_intent else None
         if not intent:
             raise NeedsHuman("缺少本次白条提交标识，已停止。")
-        data = dict(sku=config.product.sku, periods=self._quote.periods, total=self._quote.total, intent=intent)
+        data = dict(
+            sku=config.product.sku, periods=self._quote.periods, total=self._quote.total, intent=intent,
+            installments=list(self._quote.installments), fee_cents=0, discount_cents=self._quote.discount,
+        )
         with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False, encoding="utf-8") as file:
             tmp = Path(file.name)
             try:
@@ -464,6 +460,7 @@ class BaitiaoJDAdapter(PaymentMenuJDAdapter):
         try:
             quote = json.loads(self._receipt_path().read_text(encoding="utf-8"))
             total = quote["total"]
+            installments = quote["installments"]
             intent = self.baitiao_submit_intent() if self.baitiao_submit_intent else None
             if (
                 not intent
@@ -471,6 +468,11 @@ class BaitiaoJDAdapter(PaymentMenuJDAdapter):
                 or quote["sku"] != config.product.sku
                 or quote["periods"] != config.baitiao_periods
                 or type(total) is not int
+                or not isinstance(installments, list)
+                or len(installments) != config.baitiao_periods
+                or any(type(amount) is not int or amount <= 0 for amount in installments)
+                or sum(installments) != total
+                or quote["fee_cents"] != 0
                 or not config.price_allowed(total)
                 or not since
             ):
