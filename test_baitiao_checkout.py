@@ -1,12 +1,13 @@
 """用真实 Chromium 与本地拦截页面验证白条方案。没有联网或真实借款。"""
 
 import asyncio
+import json
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
-from playwright.async_api import ElementHandle, async_playwright
+from playwright.async_api import ElementHandle, Error as BrowserError, Locator, async_playwright
 
 from local_platform import UPSTREAM, configure_browser_cache
 import sys
@@ -139,6 +140,94 @@ async def test_baitiao_changes_between_final_read_and_actual_click(flow, change)
     with pytest.raises(NeedsHuman):
         await adapter.submit(cfg)
     assert await page.evaluate("window.submits") == 0
+    saved = json.loads(adapter._receipt_path().read_text())
+    assert saved["dispatch_state"] == "click_guard_blocked"
+    assert saved["dispatch_guard_event"] in {"mousedown", "pointerup", "mouseup", "click"}
+    assert saved["dispatch_guard_reason"] in {"offer", "checkout", "window"}
+
+
+@pytest.mark.asyncio
+async def test_verification_dialog_opened_by_the_merchant_stays_available(flow):
+    adapter, cfg, page, content = flow
+    content["checkout"] = CHECKOUT.replace('<div class="payment-action">',
+        '<form><button type="submit" id="verify" hidden>确认</button><div class="payment-action">').replace(
+        '<button class="btn-primary">打白条</button></div>',
+        '<button type="button" class="btn-primary">打白条</button></div></form>') + """
+    <script>
+      document.querySelector('.btn-primary').onclick=()=>{
+        window.submits++;
+        const dialog=document.createElement('section');
+        dialog.setAttribute('role','dialog');
+        dialog.innerText='请在京东完成验证';
+        document.body.append(dialog);
+        document.querySelector('form').requestSubmit(document.querySelector('#verify'));
+      };
+      document.querySelector('form').onsubmit=ev=>{ev.preventDefault();window.openVerification=true};
+    </script>"""
+    await adapter.checkout(cfg)
+    await adapter.submit(cfg)
+    assert await page.get_by_role("dialog").is_visible()
+    assert await page.evaluate("window.submits===1 && window.openVerification===true")
+    assert json.loads(adapter._receipt_path().read_text())["dispatch_state"] == "click_returned"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change_sku", [False, True])
+async def test_trial_rerender_refreshes_unchanged_fields_once(flow, monkeypatch, change_sku):
+    adapter, cfg, page, content = flow
+    content["checkout"] = CHECKOUT.replace("打白条</button>", "打白条<span hidden>其他文字</span></button>").replace(
+        "样例水</a>", "样例水</a><span class='title-x'><span class='ellipsis-x'>样例水</span></span>"
+    )
+    logs = []
+    adapter.on_diagnostic = logs.append
+    await adapter.checkout(cfg)
+    proof = adapter.checkout_proof
+    original_click = Locator.click
+    trials = []
+
+    async def render_during_trial(locator, *args, **kwargs):
+        await original_click(locator, *args, **kwargs)
+        if kwargs.get("trial"):
+            trials.append(1)
+            await page.evaluate("document.querySelector('.ellipsis-x').onclick=()=>{}")
+            if change_sku:
+                await page.evaluate("document.querySelector('[data-testid=checkout-goods] a').href='https://item.jd.com/100000000000.html'")
+
+    monkeypatch.setattr(Locator, "click", render_during_trial)
+    if change_sku:
+        with pytest.raises(NeedsHuman):
+            await adapter.submit(cfg)
+        assert adapter.checkout_proof is proof
+        assert await page.evaluate("window.submits") == 0
+        assert json.loads(adapter._receipt_path().read_text())["dispatch_state"] == "prepared"
+        assert any("尚未调用提交点击" in line for line in logs)
+    else:
+        await adapter.submit(cfg)
+        assert adapter.checkout_proof is not proof
+        assert await page.evaluate("window.submits") == 1
+        assert json.loads(adapter._receipt_path().read_text())["dispatch_state"] == "click_returned"
+    assert len(trials) == 1
+
+
+@pytest.mark.asyncio
+async def test_dispatch_error_preserves_uncertain_click_and_redacts_diagnostics(flow, monkeypatch):
+    adapter, cfg, page, _ = flow
+    await adapter.checkout(cfg)
+    logs = []
+    adapter.on_diagnostic = logs.append
+
+    async def failed_click(*args, **kwargs):
+        assert json.loads(adapter._receipt_path().read_text())["dispatch_state"] == "click_attempted"
+        raise BrowserError("private-url-and-page-text")
+
+    monkeypatch.setattr(ElementHandle, "click", failed_click)
+    with pytest.raises(BrowserError):
+        await adapter.submit(cfg)
+    assert await page.evaluate("window.submits") == 0
+    assert any("浏览器错误" in line and "已尝试点击" in line for line in logs)
+    assert all("private-url-and-page-text" not in line for line in logs)
+    with pytest.raises(NeedsHuman, match="已经尝试提交"):
+        await adapter.submit(cfg)
 
 
 @pytest.mark.asyncio

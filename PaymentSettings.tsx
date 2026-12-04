@@ -12,11 +12,11 @@ export function paymentLabel(periods?: number | null) {
 }
 
 export function creditOrderLabel(result: {outcome: string; settlement_state?: string} | null) {
-  if (result?.outcome !== 'created') return '订单结果待核验';
+  if (result?.outcome !== 'created') return '订单结果未确认';
   switch (result.settlement_state) {
-    case 'paid_verified': return '同笔订单付款已核实';
-    case 'pending_payment': return '同笔订单待付款';
-    default: return '订单已生成，付款状态待核实';
+    case 'paid_verified': return '白条订单已支付';
+    case 'pending_payment': return '已下单，京东显示待付款';
+    default: return '已下单，付款状态未确认';
   }
 }
 
@@ -75,7 +75,7 @@ export function PaymentSettings({ payment, clearOverrides }: {payment: Payment; 
       {periodsOptions.map(n => <option key={n} value={n} disabled={!supported?.includes(n)}>{paymentLabel(n)}</option>)}
     </select>
     <p className="field-hint" id="task-payment-help">{periods !== null
-      ? '启用后，工作台可在京东结算页点击“打白条”，可能立即成交并产生应还账单。仅在商品、数量、地址、预算、所选期数与零服务费均核对通过后提交。京东另行要求支付确认时，请本人完成。'
+      ? '工作台核对商品、数量、地址、预算和所选期数的零服务费后，自动提交并查询订单。打白条可能立即成交并产生应还账单。京东要求身份验证时，请在京东页面完成。'
       : supported?.length === 0 ? '当前工作台仅提供扫码付款。升级并重启后可检查白条方案。'
       : '生成订单后，由你扫码付款。'}</p>
   </>;

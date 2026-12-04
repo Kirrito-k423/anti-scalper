@@ -1,5 +1,7 @@
 """将付款期数纳入工作台任务配置和京东网页适配器。"""
 
+import re
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
@@ -12,6 +14,8 @@ from assistant import app as upstream_app
 from assistant import engine as upstream_engine
 from assistant.models import OrderResult, Status, TaskConfig
 from order_history import OrderHistoryJDAdapter
+from performance import save_receipt
+from timing import order_ref
 
 
 BAITIAO_PERIODS = (1, 3, 6, 12, 24)
@@ -46,9 +50,12 @@ class BaitiaoTaskConfig(TaskConfig):
 
 class BaitiaoOrderResult(OrderResult):
     settlement_state: Literal["paid_verified", "pending_payment", "order_verified", "unknown"] = "unknown"
+    paid_observed_at: str | None = None
+    merchant_paid_at: str | None = None
+    paid_observed_ns: int | None = None
 
 
-def _install_order_lifecycle(engine):
+def _install_order_lifecycle(engine, data):
     upstream_finish = engine.finish
     upstream_start = engine.start
     upstream_reset = engine.reset
@@ -56,7 +63,7 @@ def _install_order_lifecycle(engine):
     def start(task_id, resume=False):
         task = engine.store.get(task_id)
         if task and task["config"].get("baitiao_periods") is not None and task["status"] == Status.SUCCEEDED:
-            raise ValueError("此白条任务已有订单，请在京东同一订单详情核对付款状态")
+            raise ValueError("此白条任务已有订单，工作台会自动核对付款状态")
         return upstream_start(task_id, resume=resume)
 
     async def reset(task_id):
@@ -64,7 +71,7 @@ def _install_order_lifecycle(engine):
         if task and task["config"].get("baitiao_periods") is not None and task.get("submit_intent"):
             # The upstream reset only checks pending orders. A credit purchase
             # with a lost submission response may have settled immediately.
-            raise ValueError("白条任务已有提交记录，不能重置或再次下单；请使用恢复核验并检查京东订单及白条账单")
+            raise ValueError("白条任务已有提交记录，只能查询原订单")
         return await upstream_reset(task_id)
 
     def finish(task_id, result):
@@ -81,17 +88,27 @@ def _install_order_lifecycle(engine):
                      and candidate == result.order_id and task.get("payment_order_id") in (None, candidate)
                      and result.sku == config.product.sku and config.price_allowed(result.total_cents))
         if confirmed:
-            # Order matching alone proves creation. The payment-evidence API
-            # observes an official paid detail separately, including its amount.
             pending = result.settlement_state == "pending_payment"
-            detail = "京东显示待付款" if pending else "付款状态待核验"
+            paid = (result.settlement_state == "paid_verified" and result.paid_observed_at
+                    and result.paid_observed_ns is not None and result.paid_observed_ns > 0)
+            if paid:
+                try:
+                    observed = datetime.fromisoformat(result.paid_observed_at)
+                    paid = observed.utcoffset() is not None
+                except ValueError:
+                    paid = False
+            state = "paid_verified" if paid else "pending_payment" if pending else "order_verified"
+            detail = {"pending_payment": "京东显示待付款", "paid_verified": "京东详情已确认付款",
+                      "order_verified": "已确认下单，京东尚未显示付款凭据"}[state]
             message = f"已核实白条订单 {candidate}，核验总额 ¥{result.total_cents / 100:.2f}，{detail}"
-            final = result.model_copy(update={"settlement_state": "pending_payment" if pending else "order_verified",
-                                              "message": message})
+            if paid:
+                save_receipt(data, task_id, order_ref(task_id, candidate), result.merchant_paid_at,
+                             result.paid_observed_ns, result.paid_observed_at)
+            final = result.model_copy(update={"settlement_state": state, "message": message})
             status = Status.SUCCEEDED
         else:
             reason = result.message if isinstance(result, BaitiaoOrderResult) and result.outcome == "unknown" else "本次提交与订单明细的证据不完整"
-            message = f"白条订单待人工核对。{reason}"
+            message = reason
             final = BaitiaoOrderResult(outcome="unknown", message=message, order_id=candidate)
             status = Status.WAITING
         return engine.state(task_id, status, message, result=final.model_dump())
@@ -102,7 +119,7 @@ def _install_order_lifecycle(engine):
 def create_checkout_app(data, adapter_factory=None):
     """创建本地工作台。adapter_factory 供离线验收替换商城页面。"""
     data = Path(data)
-    def make_adapter():
+    def make_adapter(task_id=None):
         if adapter_factory is None:
             from baitiao_checkout import BaitiaoJDAdapter
             adapter = BaitiaoJDAdapter(app.state.browser, data)
@@ -111,10 +128,29 @@ def create_checkout_app(data, adapter_factory=None):
         if adapter_factory is None or hasattr(adapter, "baitiao_task_id"):
             # Capture this task rather than looking up the current worker ID
             # when an older browser callback arrives.
-            task_id = app.state.engine.task_id
+            task_id = task_id if task_id is not None else app.state.engine.task_id
             adapter.baitiao_task_id = task_id
             adapter.baitiao_stop_event = app.state.engine.stop_event
             adapter.baitiao_submit_intent = lambda: (app.state.store.get(task_id) or {}).get("submit_intent")
+            store = app.state.store
+            adapter.baitiao_saved_baseline = lambda: (store.get(task_id) or {}).get("baseline")
+
+            def record_history_order(oid):
+                task = store.get(task_id)
+                if (not task or not task["submit_intent"] or not re.fullmatch(r"[0-9]{8,24}", oid)
+                        or not isinstance(task["baseline"], list) or oid in task["baseline"]
+                        or task["submission_order_id"] not in (None, oid)
+                        or task["payment_order_id"] not in (None, oid)):
+                    return False
+                for other in [*store.tasks(), *store.tasks(deleted=True)]:
+                    if other["id"] != task_id and oid in (other["submission_order_id"], other["payment_order_id"],
+                                                         (other["result"] or {}).get("order_id")):
+                        return False
+                store.update(task_id, submission_order_id=oid)
+                app.state.engine.log(task_id, "已在京东订单列表与白条订单详情自动核实本次新增订单号")
+                return True
+
+            adapter.baitiao_on_history_order = record_history_order
         return adapter
 
     # The pinned Engine validates persisted config again at start, resume,
@@ -123,7 +159,7 @@ def create_checkout_app(data, adapter_factory=None):
     # The upstream preflight route constructs its adapter directly.
     upstream_app.JDAdapter = OrderHistoryJDAdapter
     app = upstream_app.create_app(data=data, adapter_factory=make_adapter)
-    _install_order_lifecycle(app.state.engine)
+    _install_order_lifecycle(app.state.engine, data)
     routes = app.router.routes
     create_route = next(r for r in routes if isinstance(r, APIRoute) and r.path == "/api/tasks" and "POST" in r.methods)
     edit_route = next(r for r in routes if isinstance(r, APIRoute) and r.path == "/api/tasks/{task_id}" and "PUT" in r.methods)
@@ -153,4 +189,6 @@ def create_checkout_app(data, adapter_factory=None):
     routes.remove(mount)
     app.include_router(router)
     routes.append(mount)
+    from credit_followup import install_credit_followup
+    install_credit_followup(app, make_adapter)
     return app

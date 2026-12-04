@@ -141,7 +141,7 @@ func selfTest() error {
 		for _, name := range []string{"install_local.py", "run_local.py", "performance.html", "task_profile.py",
 			"TaskTimingChart.tsx", "task_timing.css", "test_checkout_e2e.py", "PaymentSettings.tsx",
 			"baitiao_config.py", "baitiao_checkout.py", "test_baitiao_checkout.py",
-			"order_history.py", "test_order_history.py"} {
+			"order_history.py", "test_order_history.py", "credit_reconcile.py", "credit_followup.py"} {
 			if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
 				return err
 			}

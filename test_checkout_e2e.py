@@ -22,7 +22,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(UPSTREAM))
     suite = [Path(__file__).resolve().with_name(name) for name in
              ("test_checkout_e2e.py", "test_baitiao_config.py", "test_baitiao_checkout.py",
-              "test_payment_ui.py", "test_order_history.py")]
+              "test_payment_ui.py", "test_order_history.py", "test_credit_reconcile.py", "test_credit_followup.py")]
     raise SystemExit(pytest.main(["-q", *map(str, suite)]))
 
 import httpx
@@ -249,8 +249,8 @@ async def test_checkout_and_paid_detail(config, mock_shop, tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("free", [True, False], ids=["zero-fee", "fee-quoted"])
-async def test_baitiao_task_through_workbench_api(config, mock_shop, tmp_path, monkeypatch, free):
+@pytest.mark.parametrize("scenario", ["zero-fee", "fee-quoted", "lost-receipt-paid"])
+async def test_baitiao_task_through_workbench_api(config, mock_shop, tmp_path, monkeypatch, scenario):
     """真实任务入口、浏览器选择与提交、订单列表核验均走本地模拟店。"""
     from baitiao_checkout import BaitiaoJDAdapter
     from test_baitiao_checkout import CHECKOUT, SKU, URL
@@ -263,11 +263,13 @@ async def test_baitiao_task_through_workbench_api(config, mock_shop, tmp_path, m
     monkeypatch.setattr(upstream, "lan_ips", lambda: [])
     app = create_checkout_app(data, lambda: BaitiaoJDAdapter(app.state.browser, data, urls))
     checkout = CHECKOUT.replace(SKU, config.product.sku)
-    if not free:
+    if scenario == "fee-quoted":
         checkout = checkout.replace("0服务费", "含服务费¥0.08/期")
+    lost_receipt = scenario == "lost-receipt-paid"
+    detail_reads = []
     checkout += """<script>document.querySelector('.btn-primary').onclick=async () => {
-        const response=await fetch('/local-fixture-order', {method:'POST'});
-        if(response.ok) location.assign('/local-fixture-receipt');
+        const response=await fetch('/local-fixture-order', {method:'POST'}).catch(()=>null);
+        if(response?.ok) location.assign('/local-fixture-receipt');
     };</script>"""
 
     async def local_only(route):
@@ -280,10 +282,31 @@ async def test_baitiao_task_through_workbench_api(config, mock_shop, tmp_path, m
             new_order = {"id": str(123456789012 + shop["submits"]),
                          "time": datetime.now(CHINA).strftime("%Y-%m-%d %H:%M:%S")}
             shop["orders"].append(new_order)
+            if lost_receipt:
+                return await route.abort("connectionreset")
             await route.fulfill(json=new_order)
         elif parts.hostname == "trade.jd.com" and parts.path == "/local-fixture-receipt":
+            assert not lost_receipt
             await route.fulfill(content_type="text/html; charset=utf-8",
                                 body=f"<p>订单提交成功</p><p>订单号：{shop['orders'][-1]['id']}</p>")
+        elif lost_receipt and shop["orders"] and route.request.url == urls.orders:
+            order = shop["orders"][0]
+            detail = f"https://details.jd.com/normal/item.action?orderid={order['id']}"
+            await route.fulfill(content_type="text/html; charset=utf-8", body=f"""
+                <article data-order-id="{order['id']}">
+                  <a href="https://item.jd.com/{config.product.sku}.html">模拟商品</a>
+                  <span data-testid="quantity">1</span><time data-testid="order-time">{order['time']}</time>
+                  <span data-testid="order-total">¥19.53</span><p>已支付</p>
+                  <a href="{detail}">订单详情</a>
+                </article>""")
+        elif lost_receipt and shop["orders"] and route.request.url == (
+                f"https://details.jd.com/normal/item.action?orderid={shop['orders'][0]['id']}"):
+            assert route.request.method == "GET"
+            detail_reads.append(route.request.url)
+            order = shop["orders"][0]
+            await route.fulfill(content_type="text/html; charset=utf-8", body=f"""
+                <article><p>订单编号：{order['id']}</p><p>订单实付金额：￥19.53</p>
+                  <p>支付方式：京东白条</p><p>支付状态：已支付</p><p>付款时间：{order['time']}</p></article>""")
         elif route.request.url == origin + "/?stage=checkout":
             await route.fulfill(content_type="text/html", body=f"<script>location.replace({json.dumps(URL)})</script>")
         elif f"{parts.scheme}://{parts.netloc}" == origin:
@@ -317,11 +340,15 @@ async def test_baitiao_task_through_workbench_api(config, mock_shop, tmp_path, m
                 (await client.post(task_path + "/start")).raise_for_status()
                 await asyncio.wait_for(app.state.engine.job, timeout=48)
                 task = (await client.get(task_path)).json()
-                if free:
+                if scenario != "fee-quoted":
                     assert shop["submits"] == 1 and task["status"] == "succeeded", task["message"]
-                    assert task["result"]["settlement_state"] == "pending_payment"
+                    expected = "paid_verified" if lost_receipt else "pending_payment"
+                    assert task["result"]["settlement_state"] == expected
                     assert task["result"]["total_cents"] == 1953
                     assert task["result"]["order_id"] == shop["orders"][0]["id"]
+                    if lost_receipt:
+                        assert detail_reads and task["result"]["paid_observed_at"]
+                        assert (await client.post(task_path + "/resume")).status_code == 409
                     assert (await client.post(task_path + "/start")).status_code == 409
                     assert shop["submits"] == 1
                 else:

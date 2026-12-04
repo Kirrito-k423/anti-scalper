@@ -140,7 +140,7 @@ def test_payment_form_in_built_workbench():
         detail = details()
         expect(detail.get_by_role("button", name="重置到抢购前")).to_have_count(0)
         expect(detail.get_by_role("button", name="仅核验订单")).to_be_visible()
-        expect(detail.get_by_text("仅核验，先核对京东订单和白条账单。", exact=True)).to_be_visible()
+        expect(detail.get_by_text("恢复时，工作台会再次查询本次白条订单。", exact=True)).to_be_visible()
         task["config"] = base_config.copy()
         page.reload()
         expect(reset_button).to_be_visible()
@@ -152,10 +152,23 @@ def test_payment_form_in_built_workbench():
         task["config"] = dict(base_config, baitiao_periods=6)
         page.reload()
         detail = details()
-        expect(detail.locator(".order-result strong")).to_have_text("订单已生成，付款状态待核实")
+        expect(detail.locator(".order-result strong")).to_have_text("已下单，付款状态未确认")
         expect(detail.get_by_text("抢购成功，已锁单待付款", exact=True)).to_have_count(0)
-        task["result"]["settlement_state"] = "paid_verified"
+        task["result"]["settlement_state"] = "pending_payment"
         page.reload()
-        expect(details().locator(".order-result strong")).to_have_text("同笔订单付款已核实")
+        expect(details().locator(".order-result strong")).to_have_text("已下单，京东显示待付款")
+        task["result"].update(settlement_state="paid_verified", merchant_paid_at=now.isoformat())
+        page.reload()
+        detail = details()
+        expect(detail.locator(".order-result strong")).to_have_text("白条订单已支付")
+        expect(detail.get_by_text("京东付款时间", exact=False)).to_be_visible()
+        for oid, message in [(None, "订单列表暂未出现与本次提交匹配的订单。"),
+                             ("000000000001", "京东收银台正在等待本人身份验证。")]:
+            task.update(status="waiting_human", result={"outcome": "unknown", "settlement_state": "unknown",
+                        "order_id": oid, "message": message})
+            page.reload()
+            result = details().locator(".order-result")
+            expect(result.locator("strong")).to_have_text("订单结果未确认")
+            expect(result.get_by_text(message, exact=True)).to_be_visible()
         assert not blocked_hosts
         browser.close()

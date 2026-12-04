@@ -77,9 +77,11 @@ READ_ROWS = r"""(nodes, s) => {
         }
         const cardText = text(n);
         const time = n.querySelector(s.order_time);
+        const states = fields(n, '[class^="statusText-"], .order-status, .status, [data-testid="order-status"]');
+        const cancelled = states.some(el => /^(?:已取消|订单取消|订单已取消|交易关闭|交易已关闭|订单关闭|已关闭|已作废)$/.test(text(el)));
         return [{index, banner: false, ids, skus: [...skus], stamp: time?.title || text(time),
                  prices: fields(n, s.order_total).map(text), quantities: fields(n, s.quantity).map(text),
-                 pending: /待付款|等待付款|等待支付|立即付款/.test(cardText)}];
+                 cancelled, pending: /待付款|等待付款|等待支付|立即付款/.test(cardText)}];
     });
 }"""
 
@@ -88,7 +90,7 @@ def _order(row):
     ids = set(row["ids"])
     if len(ids) != 1 or not re.fullmatch(ORDER_ID, next(iter(ids))):
         raise NeedsHuman("订单号解析失败，请核对订单列表中普通订单号或拆单的子单号")
-    record = dict(id=ids.pop(), skus=set(), stamp=None, total=None, quantity=None, pending=False)
+    record = dict(id=ids.pop(), skus=set(), stamp=None, total=None, quantity=None, pending=False, cancelled=False)
     if row["banner"]:
         if not row["hasChildren"]:
             raise NeedsHuman("拆单组尚未显示子单明细，请核对订单列表")
@@ -96,7 +98,7 @@ def _order(row):
         # amounts and states used to decide whether a particular order matches.
         return record
 
-    record.update(skus=set(row["skus"]), pending=row["pending"])
+    record.update(skus=set(row["skus"]), pending=row["pending"], cancelled=row["cancelled"])
     if match := re.search(STAMP, row["stamp"]):
         try:
             record["stamp"] = datetime.strptime(match.group(), "%Y-%m-%d %H:%M:%S").replace(tzinfo=CHINA)

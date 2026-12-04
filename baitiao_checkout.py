@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from playwright.async_api import expect
+from playwright.async_api import Error as BrowserError, TimeoutError as BrowserTimeout, expect
 
 from assistant.adapters.checkout_proof import MATCHES
 from assistant.adapters.jd import SubmitProbe, check_page_access, money_cents
@@ -22,6 +22,12 @@ CHECKOUT_PATH = "/shopping/order/getOrderInfo.action"
 METHODS = '.payment-channel [class*="modePaymentLi-"]:visible'
 PLANS = '[class*="modePayment_main-"]:visible'
 BUTTON = ".payment-action button.btn-primary:visible"
+GUARD_EVENTS = {"pointerdown", "mousedown", "pointerup", "mouseup", "click", "submit", "preflight", "stop"}
+GUARD_REASONS = {
+    "window": "场次时间已变化", "button": "按钮已替换、隐藏或禁用", "label": "提交按钮文字已变化",
+    "dialog": "京东已显示弹窗", "offer": "付款方式或白条报价已变化", "checkout": "结算内容已变化",
+    "sku_handler": "商品详情入口已重绘", "stopped": "任务已停止",
+}
 AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?"
 METHOD_NAME = re.compile(r"^\s*(?:京东白条|白条支付)(?:\s|国家贴息|$)")
 FORBIDDEN = re.compile(
@@ -62,19 +68,33 @@ _CLICK_GUARD = r"""(button, [checkedOrder, checkedOffer, windowStart, windowEnd]
   const matchesCheckedOrder = CHECKOUT_MATCHES;
   const readOffer = READ_OFFER;
   const rendered = e => !!e.getClientRects().length && getComputedStyle(e).visibility === 'visible';
-  const initialLabel = button.innerText.trim(); let blocked=false;
+  const initialLabel = button.innerText.trim(); let blocked=null;
   const offerJSON = JSON.stringify(checkedOffer);
-  const valid = () => Date.now()>=windowStart && Date.now()<windowEnd && button.isConnected && rendered(button) && !button.disabled && JSON.stringify(readOffer())===offerJSON &&
-    matchesCheckedOrder(checkedOrder,true) &&
-    ['打白条','提交订单'].includes(initialLabel) && button.innerText.trim()===initialLabel &&
-    ![...document.querySelectorAll('[role="dialog"],[aria-modal="true"]')].some(rendered);
+  const problem = () => {
+    if (Date.now()<windowStart || Date.now()>=windowEnd) return 'window';
+    if (!button.isConnected || !rendered(button) || button.disabled) return 'button';
+    if (!['打白条','提交订单'].includes(initialLabel) || button.innerText.trim()!==initialLabel) return 'label';
+    if ([...document.querySelectorAll('[role="dialog"],[aria-modal="true"]')].some(rendered)) return 'dialog';
+    if (JSON.stringify(readOffer())!==offerJSON) return 'offer';
+    if (!matchesCheckedOrder(checkedOrder,true)) return matchesCheckedOrder(checkedOrder,false) ? 'sku_handler' : 'checkout';
+    return null;
+  };
   const guard = e => {
-    if (!(button.contains(e.target) || (e.type==='submit' && (e.submitter===button || e.target===button.form)))) return;
-    if (blocked || !valid()) {blocked=true; e.preventDefault(); e.stopImmediatePropagation();}
+    // Keep a follow-up verification dialog or its own submitter independent.
+    const ownSubmit = e.type==='submit' && (e.submitter===button ||
+      (!e.submitter && button.type==='submit' && e.target===button.form));
+    if (!(button.contains(e.target) || ownSubmit)) return;
+    const reason = blocked ? blocked.reason : problem();
+    if (reason) {
+      blocked ??= {event:e.type, reason};
+      e.preventDefault(); e.stopImmediatePropagation();
+    }
   };
   const types=['pointerdown','mousedown','pointerup','mouseup','click','submit'];
   for(const type of types) window.addEventListener(type,guard,true);
-  return {valid:()=>!blocked && valid(), cancel:()=>{blocked=true}, blocked:()=>blocked, remove:()=>{for(const t of types) window.removeEventListener(t,guard,true)}};
+  return {problem:()=>blocked || {event:'preflight', reason:problem()},
+    cancel:()=>{blocked ??= {event:'stop',reason:'stopped'}}, blocked:()=>blocked,
+    remove:()=>{for(const t of types) window.removeEventListener(t,guard,true)}};
 }""".replace("CHECKOUT_MATCHES", MATCHES).replace("READ_OFFER", _READ_OFFER)
 
 
@@ -308,7 +328,7 @@ class BaitiaoJDAdapter(PaymentMenuJDAdapter):
             raise NeedsHuman("未关联可恢复的本地任务，已停止。")
         return self.data / "baitiao-terms" / (self.baitiao_task_id + ".json")
 
-    def _save_quote(self, config):
+    def _save_quote(self, config, dispatch_state, guard_failure=None):
         path = self._receipt_path()
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         intent = self.baitiao_submit_intent() if self.baitiao_submit_intent else None
@@ -317,7 +337,10 @@ class BaitiaoJDAdapter(PaymentMenuJDAdapter):
         data = dict(
             sku=config.product.sku, periods=self._quote.periods, total=self._quote.total, intent=intent,
             installments=list(self._quote.installments), fee_cents=0, discount_cents=self._quote.discount,
+            dispatch_state=dispatch_state,
         )
+        if guard_failure:
+            data["dispatch_guard_event"], data["dispatch_guard_reason"] = guard_failure
         with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False, encoding="utf-8") as file:
             tmp = Path(file.name)
             try:
@@ -339,6 +362,19 @@ class BaitiaoJDAdapter(PaymentMenuJDAdapter):
             return await super().submit(config)
         if self.submitted_at is not None:
             raise NeedsHuman("本次白条任务已经尝试提交，需先核验订单。")
+        self._submit_stage = "复核商品、数量、地址和白条方案"
+        try:
+            await self._submit_baitiao(config)
+        except Exception as exc:
+            # Raw browser errors may contain the page text, URL or account data.
+            if self.on_diagnostic:
+                kind = next((name for cls, name in ((NeedsHuman, "条件检查"), (BrowserTimeout, "浏览器超时"),
+                             (BrowserError, "浏览器错误"), (OSError, "本机写入错误")) if isinstance(exc, cls)), "内部错误")
+                attempted = "已尝试点击" if self.submitted_at else "尚未调用提交点击"
+                self.on_diagnostic(f"白条提交停在「{self._submit_stage}」（{kind}，{attempted}）")
+            raise
+
+    async def _submit_baitiao(self, config):
         if self._quote is None or self.before_dispatch is None:
             raise NeedsHuman("白条缺少结算报价或持久提交保护。")
         await self._guard()
@@ -346,20 +382,34 @@ class BaitiaoJDAdapter(PaymentMenuJDAdapter):
         await self.check_manual_payment()
         if checked.total_cents != self._quote.total:
             raise NeedsHuman("上游结算金额与白条报价不一致。")
-        self._save_quote(config)
+        self._submit_stage = "保存本次白条报价"
+        self._save_quote(config, "prepared")
+        self._submit_stage = "定位唯一可见的提交按钮"
         action = self.page.locator(BUTTON)
         if await action.count() != 1:
             raise NeedsHuman("最终提交入口不唯一。")
-        action = action.filter(has_text=re.compile(r"^\s*(?:打白条|提交订单)\s*$"))
-        if await action.count() != 1 or not await action.is_enabled():
+        if (await action.inner_text()).strip() not in ("打白条", "提交订单") or not await action.is_enabled():
             raise NeedsHuman("当前按钮并非本任务已授权的白条订单提交入口。")
+        self._submit_stage = "检查按钮可点击性"
         await action.click(trial=True, timeout=2500)
+        self._submit_stage = "核对按钮就绪后的结算内容"
+        proof = self.checkout_proof
+        if proof is not None and not await proof.matches(config):
+            # A focus/scroll render can replace the product title's navigation
+            # callback while every displayed business value is identical.
+            if not await proof.matches(config, check_handlers=False):
+                raise NeedsHuman("提交前商品、数量、收货地址或支付方式已变更。")
+            refreshed = await self.read_checkout(config)
+            await self.check_manual_payment()
+            if refreshed.total_cents != self._quote.total:
+                raise NeedsHuman("重读后的结算金额与白条报价不一致。")
+            proof = self.checkout_proof
+        if proof is None or not await proof.matches(config):
+            raise NeedsHuman("提交前商品、数量、收货地址或支付方式已变更。")
         button = await action.element_handle(timeout=1000)
         if button is None:
             raise NeedsHuman("白条提交按钮已变更。")
-        proof = self.checkout_proof
-        if proof is None or not await proof.matches(config):
-            raise NeedsHuman("提交前商品、数量、收货地址或支付方式已变更。")
+        self._submit_stage = "绑定当前按钮和已核对方案"
         end = (
             min(config.purchase_end, datetime.fromisoformat(config.product.sale_end))
             if config.product.sale_end
@@ -384,19 +434,20 @@ class BaitiaoJDAdapter(PaymentMenuJDAdapter):
                 stop_watch.cancel()
                 await asyncio.gather(stop_watch, return_exceptions=True)
             # Successful navigation destroys the old execution context.
-            from playwright.async_api import Error
-
             try:
                 await guard.evaluate("g => g.remove()")
                 await guard.dispose()
                 await button.dispose()
-            except Error:
+            except BrowserError:
                 pass
 
     async def _dispatch_baitiao(self, config, button, guard, end):
+        self._submit_stage = "点击前复核白条方案、页面和执行时间"
         self.payment_pages_before = set((await self.browser.ensure()).pages)
         await self.check_manual_payment()
-        if not await guard.evaluate("g => g.valid()"):
+        preflight = await guard.evaluate("g => g.problem()")
+        if preflight["reason"]:
+            self._record_guard_failure(config, "prepared", preflight)
             raise NeedsHuman("白条页面在提交前已变更，已停止。")
         now = datetime.now(CHINA)
         if not config.purchase_start <= now < end or (
@@ -404,13 +455,31 @@ class BaitiaoJDAdapter(PaymentMenuJDAdapter):
         ):
             raise NeedsHuman("不在指定开售窗口内。")
         self.before_dispatch()
-        self.submitted_at = datetime.now(CHINA)
         self.submit_probe = SubmitProbe(self.browser, self.page, self._api_order)
         self.submit_probe.start()
+        self._submit_stage = "保存一次点击的派发记录"
+        self._save_quote(config, "click_attempted")
+        self._submit_stage = "派发一次提交点击"
+        self.submitted_at = datetime.now(CHINA)
         await button.click(timeout=max(1, min(1500, (end - now).total_seconds() * 1000)))
+        self._submit_stage = "确认页面是否允许此次点击"
         if _checkout_url(self.page.url):
-            if await guard.evaluate("g => g.blocked()"):
+            failure = await guard.evaluate("g => g.blocked()")
+            if failure:
+                self._record_guard_failure(config, "click_guard_blocked", failure)
                 raise NeedsHuman("白条页面在点击时已变更，已阻止提交。")
+        if not self._candidate_conflict:
+            self._save_quote(config, "click_returned")
+        if self.on_diagnostic:
+            self.on_diagnostic("白条提交按钮的一次点击已返回，正在等待京东订单回执")
+
+    def _record_guard_failure(self, config, state, failure):
+        event, reason = failure.get("event"), failure.get("reason")
+        if event not in GUARD_EVENTS or reason not in GUARD_REASONS:
+            event, reason = "unknown", "unknown"
+        self._submit_stage = f"按钮检查 {event} / {GUARD_REASONS.get(reason, '未知原因')}"
+        if not self._candidate_conflict:
+            self._save_quote(config, state, (event, reason))
 
     async def enter_payment(self, config):
         if getattr(config, "baitiao_periods", None) is None:
@@ -438,6 +507,8 @@ class BaitiaoJDAdapter(PaymentMenuJDAdapter):
             if parts.scheme != "https" or parts.netloc not in ("trade.jd.com", "pcashier.jd.com", "payc.m.jd.com"):
                 continue
             text = await check_page_access(self.browser, page)
+            if re.search(r"请输入(?:短信验证码|支付密码)|请(?:进行|完成)(?:人脸识别|身份验证)|请在京东\s*App\s*中确认", text, re.I):
+                self._credit_identity_pending = True
             cashier = parts.netloc in ("pcashier.jd.com", "payc.m.jd.com") and "收银台" in text
             if cashier or (parts.path != CHECKOUT_PATH and re.search("订单提交成功|下单成功|订单已提交", text)):
                 found.update(re.findall(r"订单(?:编号|号)\s*[:：]?\s*(\d{8,})\b", text))
@@ -449,6 +520,8 @@ class BaitiaoJDAdapter(PaymentMenuJDAdapter):
         if getattr(config, "baitiao_periods", None) is None:
             return await super().verify(config, baseline, since)
         from baitiao_config import BaitiaoOrderResult
+        from credit_reconcile import reconcile
+        from playwright.async_api import Error as BrowserError
 
         self._configure(config)
 
@@ -457,6 +530,7 @@ class BaitiaoJDAdapter(PaymentMenuJDAdapter):
                 outcome="unknown", message=message, order_id=self.expected_order_id, settlement_state="unknown"
             )
 
+        dispatch = None
         try:
             quote = json.loads(self._receipt_path().read_text(encoding="utf-8"))
             total = quote["total"]
@@ -476,43 +550,15 @@ class BaitiaoJDAdapter(PaymentMenuJDAdapter):
                 or not config.price_allowed(total)
                 or not since
             ):
-                return unknown("缺少本次准确结算证据，请本人查看订单。")
-            for attempt in range(3):
-                if self.submit_probe is not None:
-                    self.submit_probe.check()
-                visible = await self._visible_order()
-                if visible and not self.expected_order_id:
-                    self._api_order(visible)
-                if self._candidate_conflict:
-                    return unknown("本次提交出现互相矛盾的订单号，请本人核验。")
-                if self.expected_order_id:
-                    orders = await self._orders(config, since=since, baseline=baseline)
-                    matching = [
-                        o
-                        for o in orders
-                        if o["id"] == self.expected_order_id
-                        and o["id"] not in baseline
-                        and o["skus"] == {config.product.sku}
-                        and o["quantity"] == config.quantity
-                        and o["total"] == total
-                        and o["stamp"]
-                        and since - timedelta(seconds=5)
-                        <= o["stamp"]
-                        <= datetime.now(CHINA) + timedelta(seconds=5)
-                    ]
-                    if len(matching) == 1:
-                        state = "pending_payment" if matching[0]["pending"] else "order_verified"
-                        return BaitiaoOrderResult(
-                            outcome="created",
-                            order_id=self.expected_order_id,
-                            sku=config.product.sku,
-                            total_cents=total,
-                            message="已核对本次白条订单。",
-                            settlement_state=state,
-                            url=self.urls.orders,
-                        )
-                if attempt < 2:
-                    await asyncio.sleep(1)
-        except (OSError, KeyError, TypeError, ValueError, NeedsHuman):
-            return unknown("缺少完整白条订单证据或页面需要本人处理。")
-        return unknown("尚未在订单列表确认本次白条订单，请本人核验。")
+                return unknown("本次提交的免息报价、期数或任务记录不完整。")
+            dispatch = quote.get("dispatch_state")
+            if dispatch == "prepared":
+                return unknown("本次已保存免息方案，工作台在发起提交点击前停止。")
+            return await reconcile(self, config, baseline, since, total)
+        except NeedsHuman as exc:
+            prefix = "白条点击保护已拦截页面变化。" if dispatch == "click_guard_blocked" else ""
+            return unknown(prefix + str(exc))
+        except BrowserError:
+            return unknown("京东订单页面尚未成功加载，无法确认本次订单结果。")
+        except (OSError, KeyError, TypeError, ValueError):
+            return unknown("本次任务的持久报价或提交记录无法读取。")
