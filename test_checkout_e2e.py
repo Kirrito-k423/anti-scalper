@@ -38,6 +38,41 @@ from performance import install_performance
 from timing import install_timing
 
 
+async def check_task_chart(browser, client):
+    """从实际构建的工作台打开任务和日志入口，所有读取均限于本次模拟任务。"""
+    context = await browser.new_context(locale="zh-CN", viewport={"width": 1200, "height": 850},
+                                        service_workers="block")
+    try:
+        async def local_workbench(route):
+            req = route.request
+            url = urlsplit(req.url)
+            if req.method != "GET" or url.netloc != "127.0.0.1":
+                return await route.abort()
+            resource = url.path + (("?" + url.query) if url.query else "")
+            response = await client.get(resource)
+            await route.fulfill(status=response.status_code, body=response.content,
+                                content_type=response.headers.get("content-type", "application/octet-stream"))
+
+        await context.route("**/*", local_workbench)
+        await context.route_web_socket("**/*", lambda ws: None)
+        page = await context.new_page()
+        await page.goto("http://127.0.0.1/")
+        await page.locator(".task-product").click()
+        chart = page.get_by_role("region", name="任务耗时分解")
+        await chart.locator("[data-timing-bar]").first.wait_for()
+        assert await chart.locator("[data-timing-segment]").count() >= 2
+        await page.get_by_role("button", name="关闭对话框").click()
+
+        await page.set_viewport_size({"width": 390, "height": 844})
+        await page.get_by_role("button", name="查看相关任务").first.click()
+        bar = chart.locator("[data-timing-bar]").first
+        await bar.wait_for()
+        assert await bar.evaluate("bar => bar.clientWidth > 0")
+        assert await chart.evaluate("chart => chart.scrollWidth <= chart.clientWidth + 1")
+    finally:
+        await context.close()
+
+
 @pytest.mark.asyncio
 async def test_checkout_and_paid_detail(config, mock_shop, tmp_path, monkeypatch):
     shop, origin = mock_shop
@@ -141,6 +176,7 @@ async def test_checkout_and_paid_detail(config, mock_shop, tmp_path, monkeypatch
                 (await client.post(verify_path)).raise_for_status()
                 again = (await client.get("/api/performance")).json()["runs"][0]
                 assert again["paid_observed_at"] == after["paid_observed_at"]
+                await check_task_chart(browser, client)
                 assert (await client.post(f"/api/tasks/{task_id}/start")).status_code == 409
                 assert shop["submits"] == 1 and shop.get("/cancel-order", 0) == 0
                 assert intercepted_details == ["待付款", "已支付", "已支付"]

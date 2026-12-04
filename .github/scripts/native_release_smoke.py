@@ -91,15 +91,16 @@ def verify_server(executable, env, directory):
                     raise RuntimeError("Timed out waiting for the workbench health response")
                 time.sleep(0.3)
         require(health.get("ok") is True, "Workbench health check failed")
-        for path, marker in [("/", b"/assets/"), ("/performance", b"/api/performance")]:
+        for path, marker in [("/", b"checkout-task-timing"), ("/performance", b"/api/performance")]:
             with http.open(ORIGIN + path, timeout=5) as response:
                 require(marker in response.read(), f"Missing UI response for {path}")
-        try:
-            http.open(ORIGIN + "/api/performance", timeout=5).close()
-        except HTTPError as exc:
-            require(exc.code == 401, f"Expected authentication challenge, got {exc.code}")
-        else:
-            raise RuntimeError("Anonymous performance requests should require login")
+        for path in ["/api/performance", "/api/tasks/fixture/performance"]:
+            try:
+                http.open(ORIGIN + path, timeout=5).close()
+            except HTTPError as exc:
+                require(exc.code == 401, f"Expected authentication challenge, got {exc.code}")
+            else:
+                raise RuntimeError(f"Anonymous timing request allowed for {path}")
         print("Verified loopback health, both UI pages and session protection", flush=True)
     finally:
         if process.poll() is None:

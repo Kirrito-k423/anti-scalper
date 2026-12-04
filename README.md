@@ -17,7 +17,9 @@
 
 ## 读取一次购买的耗时
 
-登录工作台后打开本地 `/performance` 页面。点击一条记录可查看各阶段的绝对时间和耗时。
+点击商品名，或点击「运行动态」右侧的箭头，在任务详情查看耗时分解。横向堆叠柱按时间列出各步骤，可查看最耗时的环节、哪些准备已经提前完成，以及哪些步骤必须到点执行。旧任务沿用当时保存的日志，缺少起止记录的步骤会注明。
+
+提交请求的「响应头」和「取证完成」从同一个请求起点计算。比如两项读数为 733 ms 和 755 ms，响应头到取证完成约用 22 ms。请求还可能与页面操作同时进行，所以这两项单独列出。需要比较多次运行时，打开本地 `/performance`。
 
 | 指标 | 起点 | 终点 |
 | --- | --- | --- |
@@ -32,7 +34,7 @@
 在 macOS 上安装 Go、Python 3 和 Apple 命令行开发工具，在项目根目录执行以下命令。构建器生成 Windows x64 和 macOS Universal 两份压缩包。
 
 ```sh
-python3 build_desktop.py --version v0.1.0 --target all --output-dir dist/release
+python3 build_desktop.py --version v0.2.0 --target all --output-dir dist/release
 ```
 
 两个平台的原生验证覆盖启动器自检、本地服务和模拟购买。[GitHub Actions](https://github.com/Kirrito-k423/anti-scalper/actions)

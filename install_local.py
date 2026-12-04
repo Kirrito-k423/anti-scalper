@@ -1,6 +1,7 @@
 """准备固定版本的上游、Python 依赖、前端和浏览器。"""
 
 import argparse
+import hashlib
 import os
 import re
 import shutil
@@ -14,6 +15,11 @@ from local_platform import DEPENDENCY_ROOT, PIN, ROOT, UPSTREAM, VENV_PYTHON, co
 
 
 REPOSITORY = "https://github.com/EndermanMY/Shopping_assistant.git"
+OVERLAY_DIR = Path(__file__).resolve().parent
+OVERLAY_FILES = ("TaskTimingChart.tsx", "task_timing.css")
+DETAIL_ANCHOR = '<div className="detail-actions">'
+DETAIL_COMPONENT = '<TaskTimingChart key={selected.id} taskId={selected.id} taskStatus={selected.status} />'
+COMPONENT_IMPORT = "import TaskTimingChart from './TaskTimingChart';"
 
 
 def run(*args, cwd=ROOT, capture=False):
@@ -61,13 +67,55 @@ def ensure_source():
     check_revision()
 
 
+def frontend_stamp():
+    digest = hashlib.sha256()
+    for value in (PIN, DETAIL_ANCHOR, DETAIL_COMPONENT, COMPONENT_IMPORT):
+        digest.update(value.encode())
+    for name in OVERLAY_FILES:
+        digest.update((OVERLAY_DIR / name).read_bytes())
+    return '<meta name="checkout-task-timing" content="' + digest.hexdigest() + '">'
+
+
 def frontend_ready():
     output = UPSTREAM / "frontend/dist"
     index = output / "index.html"
     if not index.is_file():
         return False
-    assets = re.findall(r'(?:src|href)="/(assets/[^"]+)"', index.read_text(encoding="utf-8"))
-    return bool(assets) and all((output / asset).is_file() for asset in assets)
+    page = index.read_text(encoding="utf-8")
+    assets = re.findall(r'(?:src|href)="/(assets/[^"]+)"', page)
+    return frontend_stamp() in page and bool(assets) and all((output / asset).is_file() for asset in assets)
+
+
+def build_frontend(npm):
+    frontend = UPSTREAM / "frontend"
+    # Vite and TypeScript resolve the pinned dependencies from the parent project.
+    # Building in a copy leaves the upstream checkout and its active UI intact.
+    with tempfile.TemporaryDirectory(prefix=".workbench-build-", dir=frontend) as tmp:
+        stage = Path(tmp)
+        for name in ("index.html", "package.json", "tsconfig.json", "vite.config.ts"):
+            shutil.copyfile(frontend / name, stage / name)
+        shutil.copytree(frontend / "src", stage / "src")
+        main = stage / "src/main.tsx"
+        text = main.read_text(encoding="utf-8")
+        if text.count(DETAIL_ANCHOR) != 1:
+            raise SystemExit("无法定位固定版本工作台的任务详情组件，已保留已有页面。")
+        main.write_text(COMPONENT_IMPORT + "\n" + text.replace(DETAIL_ANCHOR, DETAIL_COMPONENT + DETAIL_ANCHOR),
+                        encoding="utf-8")
+        for name in OVERLAY_FILES:
+            shutil.copyfile(OVERLAY_DIR / name, stage / "src" / name)
+        run(npm, "run", "build", cwd=stage)
+        output = frontend / "dist"
+        (output / "assets").mkdir(parents=True, exist_ok=True)
+        built = stage / "dist"
+        # Content-hashed assets from previous versions may still be open in a browser.
+        for asset in (built / "assets").iterdir():
+            os.replace(asset, output / "assets" / asset.name)
+        entry = built / "index.html"
+        page = entry.read_text(encoding="utf-8")
+        if page.count("</head>") != 1:
+            raise SystemExit("编译后的页面缺少 HTML 头部，已保留已有入口。")
+        entry.write_text(page.replace("</head>", frontend_stamp() + "</head>"), encoding="utf-8")
+        os.replace(entry, output / "index.html")
 
 
 def dependencies_ready():
@@ -115,13 +163,13 @@ def setup(*, check_only):
             "--index-url", "https://pypi.org/simple", "-r", UPSTREAM / "requirements.lock.txt")
     if not frontend_ready():
         if check_only:
-            raise SystemExit("缺少前端页面或资源。")
+            raise SystemExit("任务详情前端需要构建或更新。")
         npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
         if not npm:
             raise SystemExit("首次构建需要 Node.js 22.12+ 或 24+ 及 npm。")
         frontend = UPSTREAM / "frontend"
         run(npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund", cwd=frontend)
-        run(npm, "run", "build", cwd=frontend)
+        build_frontend(npm)
     if not browser_ready():
         if check_only:
             raise SystemExit("缺少与 Playwright 匹配的 Chromium。")

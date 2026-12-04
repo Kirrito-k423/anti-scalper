@@ -25,6 +25,7 @@ CASES = [
     "test_find_similar_product_state",
     "test_timing",
     "test_performance",
+    "test_task_profile",
 ]
 
 
@@ -59,6 +60,7 @@ def main():
             str(Path(__file__).with_name("test_mac_adapter.py")),
             str(Path(__file__).with_name("test_timing.py")),
             str(Path(__file__).with_name("test_performance.py")),
+            str(Path(__file__).with_name("test_task_profile.py")),
             "-k", " or ".join(CASES),
         ])
 

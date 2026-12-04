@@ -12,6 +12,7 @@ FILES = (
     "RUN.md", "start.cmd", "start.command", "local_platform.py", "install_local.py",
     "run_local.py", "mac_adapter.py", "verify_mac.py", "test_mac_adapter.py",
     "timing.py", "test_timing.py", "performance.py", "test_performance.py",
+    "task_profile.py", "test_task_profile.py", "TaskTimingChart.tsx", "task_timing.css",
     "performance.html", "test_checkout_e2e.py", "e2e-sample.json", "package_local.py",
 )
 

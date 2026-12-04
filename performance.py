@@ -18,6 +18,7 @@ from playwright.async_api import Error as BrowserError
 from starlette.routing import Mount
 
 from timing import PROCESS_ID, order_ref
+from task_profile import STAGES, build_task_profile
 
 CHINA = ZoneInfo("Asia/Shanghai")
 LOGGER = logging.getLogger(__name__)
@@ -63,16 +64,19 @@ def paid_evidence(text, order_id, cents):
     return {"merchant_paid_at": merchant_time.isoformat() if merchant_time else None}
 
 
-def read_runs(data):
+def read_runs(data, task_id=None):
     runs = {}
     path = data / "timing.jsonl"
     if not path.exists():
         return runs
     with path.open(encoding="utf-8") as stream:
         for line in stream:
+            if task_id is not None and task_id not in line:
+                continue
             try:
                 event = json.loads(line)
-                if all(isinstance(event[key], str) for key in ("run_id", "task_id", "event", "at", "sku")):
+                if (all(isinstance(event[key], str) for key in ("run_id", "task_id", "event", "at", "sku"))
+                        and (task_id is None or event["task_id"] == task_id)):
                     runs.setdefault(event["run_id"], []).append(event)
             except (ValueError, KeyError, TypeError):
                 continue
@@ -120,7 +124,13 @@ def summarize(events, saved):
     final = by_type.get("final", {})
     pending_status = "running" if first.get("process_id") == PROCESS_ID else "unknown"
     submit_to_paid = duration_ms(submitted, paid)
-    stages = [{k: e.get(k) for k in ("event", "at", "elapsed_ms")} for e in events]
+    stages = []
+    for event in events:
+        row = {k: event.get(k) for k in ("event", "at", "elapsed_ms")}
+        if event["event"] in {"stage_begin", "stage_end"}:
+            name = STAGES.get(event.get("stage"), STAGES["unclassified"])[0]
+            row["label"] = name + ("开始" if event["event"] == "stage_begin" else "结束")
+        stages.append(row)
     if paid:
         stages.append({"event": "payment_observed", "at": paid["at"], "elapsed_ms": duration_ms(first, paid)})
     return {
@@ -176,6 +186,23 @@ def install_performance(app, data_dir):
     async def performance():
         recorded = receipts(data)
         return {"runs": [summarize(events, recorded) for events in reversed(read_runs(data).values())]}
+
+    @router.get("/api/tasks/{task_id}/performance")
+    def task_performance(task_id: str):
+        # A read-only WAL snapshot avoids holding the engine's Python lock
+        # while scanning history. Store.events() only exposes the last 300 rows.
+        uri = (data / "assistant.db").resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            row = db.execute("SELECT id,status,config,message FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if row is None:
+                raise HTTPException(404, "找不到这个任务")
+            task = dict(row)
+            task["config"] = json.loads(task["config"])
+            logs = list(db.execute(
+                "SELECT id, time, message FROM events WHERE task_id=? ORDER BY id", (task_id,)))
+        return build_task_profile(task, logs, read_runs(data, task_id), receipts(data), PROCESS_ID)
 
     @router.post("/api/performance/{run_id}/verify-payment")
     async def verify(run_id: str):

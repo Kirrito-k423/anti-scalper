@@ -103,7 +103,9 @@
       submit_call: "提交函数开始", dispatch_ready: "准备派发提交动作", submit_returned: "提交函数返回",
       submit_exception: "提交函数异常", order_candidate: "收到候选订单号", cashier_entered: "已进入收银台",
       order_matched: "核实本次新订单", order_matched_on_recovery: "恢复后核实订单", operation_exception: "任务发生异常",
-      final: "运行结束", payment_observed: "观察到同一订单已付款"
+      stage_begin: "步骤开始", stage_end: "步骤结束", order_reported_unchecked: "获取订单号（未核对商品）",
+      payment_check_started: "开始检查收银台", http_response_sample: "提交请求取证完成",
+      cleanup_exception: "结束清理异常", final: "运行结束", payment_observed: "观察到同一订单已付款"
     };
     function node(tag, value = "", className = "") {
       const element = document.createElement(tag);
@@ -182,7 +184,7 @@
         const item = node("li");
         const time = node("time", stamp(stage.at));
         if (stage.at) time.dateTime = stage.at;
-        item.append(node("div", label(stages, stage.event), "event-name"), time,
+        item.append(node("div", stage.label || label(stages, stage.event), "event-name"), time,
           node("span", elapsed(stage.elapsed_ms), "event-offset"));
         timeline.append(item);
       }

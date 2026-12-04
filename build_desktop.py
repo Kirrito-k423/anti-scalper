@@ -16,7 +16,8 @@ from local_platform import PIN
 ROOT = Path(__file__).resolve().parent
 PAYLOAD = (
     "install_local.py", "local_platform.py", "mac_adapter.py", "run_local.py",
-    "performance.html", "performance.py", "timing.py", "test_checkout_e2e.py",
+    "performance.html", "performance.py", "task_profile.py", "timing.py", "test_checkout_e2e.py",
+    "TaskTimingChart.tsx", "task_timing.css",
 )
 DOCUMENTS = ("LICENSE", "THIRD_PARTY_NOTICES.md", "desktop/START-HERE.md")
 
