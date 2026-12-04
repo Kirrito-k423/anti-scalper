@@ -18,7 +18,7 @@ from playwright.async_api import Error as BrowserError
 from starlette.routing import Mount
 
 from timing import PROCESS_ID, order_ref
-from task_profile import STAGES, build_task_profile
+from task_profile import STAGES, build_task_profile, payment_receipts_by_run
 
 CHINA = ZoneInfo("Asia/Shanghai")
 LOGGER = logging.getLogger(__name__)
@@ -114,12 +114,14 @@ def save_receipt(data, task_id, ref, merchant_paid_at, observed_ns, observed_at)
                    (task_id, ref, observed_at, PROCESS_ID, observed_ns, merchant_paid_at))
 
 
-def summarize(events, saved):
+def summarize(events, saved, *, linked=None):
     first = events[0]
     by_type = {e["event"]: e for e in events}
     order = by_type.get("order_matched", {})
     match = order or by_type.get("order_matched_on_recovery", {})
-    paid = saved.get((first["task_id"], match.get("order_ref")), {})
+    if linked is None:
+        linked = payment_receipts_by_run({first["run_id"]: events}, saved)
+    paid = linked.get(first["run_id"], {})
     submitted = by_type.get("dispatch_ready", {})
     final = by_type.get("final", {})
     pending_status = "running" if first.get("process_id") == PROCESS_ID else "unknown"
@@ -185,7 +187,9 @@ def install_performance(app, data_dir):
     @router.get("/api/performance")
     async def performance():
         recorded = receipts(data)
-        return {"runs": [summarize(events, recorded) for events in reversed(read_runs(data).values())]}
+        runs = read_runs(data)
+        linked = payment_receipts_by_run(runs, recorded)
+        return {"runs": [summarize(events, recorded, linked=linked) for events in reversed(runs.values())]}
 
     @router.get("/api/tasks/{task_id}/performance")
     def task_performance(task_id: str):
@@ -206,10 +210,12 @@ def install_performance(app, data_dir):
 
     @router.post("/api/performance/{run_id}/verify-payment")
     async def verify(run_id: str):
-        events = read_runs(data).get(run_id)
+        runs = read_runs(data)
+        events = runs.get(run_id)
         if not events:
             raise HTTPException(404, "找不到这次运行")
-        if summarize(events, receipts(data))["paid_observed_at"]:
+        recorded = receipts(data)
+        if summarize(events, recorded, linked=payment_receipts_by_run(runs, recorded))["paid_observed_at"]:
             return {"message": "已核验这笔订单，保留首次观测时间。"}
         if await verify_open_detail(app, data, events, detail_pages()):
             return {"message": "已核对订单编号、实付金额及付款状态，首次观测时间已记录。"}

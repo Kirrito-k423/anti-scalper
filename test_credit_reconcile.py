@@ -11,7 +11,7 @@ from local_platform import configure_browser_cache
 configure_browser_cache()
 
 from assistant.models import CHINA, NeedsHuman
-from credit_reconcile import detail_evidence, read_detail, reconcile
+from credit_reconcile import Detail, detail_evidence, read_detail, reconcile
 
 
 OID = "810000000001"
@@ -52,9 +52,9 @@ class Recovery:
         return True
 
 
-def run(adapter):
+def run(adapter, discount=0):
     cfg = SimpleNamespace(product=SimpleNamespace(sku=SKU), quantity=1, baitiao_periods=1)
-    return reconcile(adapter, cfg, [], WHEN, 1953)
+    return reconcile(adapter, cfg, [], WHEN, 1953, discount)
 
 
 @pytest.mark.asyncio
@@ -159,3 +159,68 @@ async def test_failed_atomic_candidate_claim_stays_unconfirmed(monkeypatch):
 def test_detail_amount_with_thousands_grouping():
     assert detail_evidence(PAID.replace("19.53", "5,999.00"), OID, 599900, 1).paid
     assert not detail_evidence(PAID.replace("19.53", "5,99.00"), OID, 59900, 1).paid
+
+
+@pytest.mark.asyncio
+async def test_receipt_allows_exact_gross_list_price_without_claiming_payment(monkeypatch):
+    adapter = Recovery([row(total=1990, pending=True)], [])
+    async def missing_detail(*args):
+        return Detail()
+    monkeypatch.setattr("credit_reconcile.read_detail", missing_detail)
+    with pytest.raises(NeedsHuman, match="暂未显示"):
+        await run(adapter, discount=37)
+    adapter.expected_order_id = "810000000099"
+    with pytest.raises(NeedsHuman, match="暂未显示"):
+        await run(adapter, discount=37)
+    adapter.expected_order_id = OID
+    with pytest.raises(NeedsHuman, match="暂未显示"):
+        await run(adapter, discount=36)
+    result = await run(adapter, discount=37)
+    assert result.settlement_state == "pending_payment"
+    assert result.order_list_cents == 1990 and result.checkout_quote_cents == 1953
+    assert result.paid_verified_cents is None and result.paid_observed_at is None
+
+
+ONLINE = (f"订单号：{OID}\n付款成功\n付款方式：在线支付\n付款时间：\n2026-01-01 10:00:01"
+          "\n支付优惠：\n¥0.37\n应付总额：¥19.90\n实付款：\n¥19.53")
+
+
+def test_net_amount_and_merchant_payment_evidence_only():
+    verified = detail_evidence(ONLINE, OID, 1953, 1, receipt_discount=37)
+    assert verified.paid and not verified.credit_order and verified.merchant_paid_at
+    with pytest.raises(NeedsHuman, match="报价"):
+        detail_evidence(ONLINE.replace("实付款：\n¥19.53", "实付款：\n¥19.90"), OID, 1953, 1, receipt_discount=37)
+    assert not detail_evidence(ONLINE.replace("实付款：\n¥19.53", ""), OID, 1953, 1, receipt_discount=37).paid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("popup", [True, False], ids=["popup", "same-tab"])
+async def test_merchant_detail_from_the_matching_order_card(popup):
+    orders_url = "https://order.jd.com/center/list.action"
+    detail_url = f"https://details.jd.com/normal/item.action?orderid={OID}&PassKey=mock-only"
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(channel="chromium")
+        try:
+            context = await browser.new_context(service_workers="block")
+            requests = []
+            async def serve(route):
+                url = route.request.url
+                requests.append((route.request.method, url))
+                if url == orders_url:
+                    action = f"window.open('{detail_url}')" if popup else f"location.href='{detail_url}'"
+                    html = (f"<div data-order-id='810000000009'><button>订单详情</button></div>"
+                            f"<div data-order-id='{OID}'><button onclick=\"{action}\">订单详情</button></div>")
+                elif url == detail_url:
+                    html = "".join(f"<div>{line}</div>" for line in ONLINE.splitlines())
+                else:
+                    return await route.abort()
+                await route.fulfill(content_type="text/html; charset=utf-8", body=html)
+            async def ensure():
+                return context
+            await context.route("**/*", serve)
+            evidence = await read_detail(SimpleNamespace(ensure=ensure), OID, 1953, 1, orders_url, 37)
+            assert evidence.paid and not evidence.credit_order
+            assert requests == [("GET", orders_url), ("GET", detail_url)]
+            assert not context.pages
+        finally:
+            await browser.close()

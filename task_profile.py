@@ -143,7 +143,50 @@ def _observations(profile, events, logs):
         _http(profile, headers, body, start)
 
 
-def _timed(events, logs, task_status, latest, saved, process_id):
+def payment_receipts_by_run(runs, saved):
+    """Link verified receipts to the exact order seen by each run, including recovery."""
+    paid = {}
+    purchases = {}
+    fallback = {}
+    for run_id, events in runs.items():
+        if not events:
+            continue
+        head = events[0]
+        matched = {e["order_ref"] for e in events if e.get("order_ref")
+                   and e["event"] in ("order_matched", "order_matched_on_recovery")}
+        if len(matched) == 1:
+            receipt = saved.get((head["task_id"], next(iter(matched))))
+            if receipt:
+                paid[run_id] = receipt
+        if head.get("mode") != "purchase":
+            continue
+        # Two purchase attempts can share a task after a rearm. Claim all IDs
+        # seen on either attempt so a duplicate candidate cannot pay both.
+        candidates = {e["order_ref"] for e in events if e["event"] == "order_candidate" and e.get("order_ref")}
+        for ref in candidates | matched:
+            purchases.setdefault((head["task_id"], ref), set()).add(run_id)
+        if matched or len(candidates) != 1 or any(e.get("signal") == "conflict" for e in events):
+            continue
+        ready = next((i for i, e in enumerate(events) if e["event"] == "dispatch_ready"), None)
+        if ready is not None and any(e["event"] == "order_candidate" and e.get("order_ref")
+                                     for e in events[ready + 1:]):
+            fallback[run_id] = ((head["task_id"], next(iter(candidates))), events[ready])
+    for run_id, (key, dispatch) in fallback.items():
+        receipt = saved.get(key)
+        if purchases[key] != {run_id} or not receipt:
+            continue
+        if receipt.get("process_id") and receipt["process_id"] == dispatch.get("process_id"):
+            start, end = dispatch.get("monotonic_ns"), receipt.get("monotonic_ns")
+            if type(start) is not int or type(end) is not int:
+                continue
+        else:
+            start, end = _date(dispatch.get("at")), _date(receipt.get("at"))
+        if start is not None and end is not None and end >= start:
+            paid[run_id] = receipt
+    return paid
+
+
+def _timed(events, logs, task_status, latest, paid, process_id):
     first = next((e for e in events if e["event"] == "start"), None)
     head = first or events[0]
     stamp, scheduled = _date(head["at"]), _date(head.get("scheduled_at"))
@@ -216,8 +259,6 @@ def _timed(events, logs, task_status, latest, saved, process_id):
         profile["notes"].append("本次缺少结束时标，图截止到最后一个已记录的事件。")
     if not fine:
         profile["notes"].append("此版本只记录阶段边界，准备、等待和页面细项无法完全拆分。")
-    match = next((e for _, e in rows if e["event"] in {"order_matched", "order_matched_on_recovery"}), {})
-    paid = saved.get((head["task_id"], match.get("order_ref")))
     if paid:
         profile["status"] = "paid_verified"
         if final and paid.get("process_id") == first["process_id"] and isinstance(paid.get("monotonic_ns"), int):
@@ -345,6 +386,7 @@ def build_task_profile(task, task_events, runs, saved, process_id):
         if len(candidates) == 1:
             matches[candidates[0]] = i
     profiles = []
+    paid_runs = payment_receipts_by_run(runs, saved)
     for i, logs in enumerate(groups):
         if i not in matches.values():
             profiles.append(_legacy(logs, task, i == len(groups) - 1 and current is logs))
@@ -352,7 +394,7 @@ def build_task_profile(task, task_events, runs, saved, process_id):
         i = matches.get(j)
         logs = groups[i] if i is not None else []
         latest = (i == len(groups) - 1 and current is logs) if i is not None else j == len(pending) - 1
-        profiles.append(_timed(events, logs, task["status"], latest, saved, process_id))
+        profiles.append(_timed(events, logs, task["status"], latest, paid_runs.get(events[0]["run_id"]), process_id))
     if not profiles and task["status"] != "draft":
         empty = _base("legacy-unobserved", "unknown", task["status"], "legacy", "unknown",
                       None, (task.get("config") or {}).get("scheduled_at"), None)

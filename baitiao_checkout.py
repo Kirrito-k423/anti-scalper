@@ -570,7 +570,7 @@ class BaitiaoJDAdapter(PaymentMenuJDAdapter):
             if parts.scheme != "https" or parts.netloc not in ("trade.jd.com", "pcashier.jd.com", "payc.m.jd.com"):
                 continue
             text = await check_page_access(self.browser, page)
-            if re.search(r"请输入(?:短信验证码|支付密码)|请(?:进行|完成)(?:人脸识别|身份验证)|请在京东\s*App\s*中确认", text, re.I):
+            if re.search(r"请输入(?:短信验证码|(?:\s*[0-9]+\s*位(?:数字)?\s*)?支付密码)|请(?:进行|完成)(?:人脸识别|身份验证)|请在京东\s*App\s*中确认", text, re.I):
                 self._credit_identity_pending = True
             cashier = parts.netloc in ("pcashier.jd.com", "payc.m.jd.com") and "收银台" in text
             if cashier or (parts.path != CHECKOUT_PATH and re.search("订单提交成功|下单成功|订单已提交", text)):
@@ -597,6 +597,7 @@ class BaitiaoJDAdapter(PaymentMenuJDAdapter):
         try:
             quote = json.loads(self._receipt_path().read_text(encoding="utf-8"))
             total = quote["total"]
+            discount = quote.get("discount_cents", 0)
             installments = quote["installments"]
             intent = self.baitiao_submit_intent() if self.baitiao_submit_intent else None
             if (
@@ -605,6 +606,7 @@ class BaitiaoJDAdapter(PaymentMenuJDAdapter):
                 or quote["sku"] != config.product.sku
                 or quote["periods"] != config.baitiao_periods
                 or type(total) is not int
+                or type(discount) is not int or discount < 0
                 or not isinstance(installments, list)
                 or len(installments) != config.baitiao_periods
                 or any(type(amount) is not int or amount <= 0 for amount in installments)
@@ -617,7 +619,7 @@ class BaitiaoJDAdapter(PaymentMenuJDAdapter):
             dispatch = quote.get("dispatch_state")
             if dispatch == "prepared":
                 return unknown("本次已保存免息方案，工作台在发起提交点击前停止。")
-            return await reconcile(self, config, baseline, since, total)
+            return await reconcile(self, config, baseline, since, total, discount)
         except NeedsHuman as exc:
             prefix = "白条点击保护已拦截页面变化。" if dispatch == "click_guard_blocked" else ""
             return unknown(prefix + str(exc))

@@ -6,12 +6,14 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
+from urllib.parse import urlsplit
 
 from playwright.async_api import Error as BrowserError
 
 from assistant.models import CHINA, NeedsHuman
 from assistant.protection import AccessLimited, check_access, check_page_access
 from performance import detail_order_id, paid_evidence
+from order_history import BANNER, READ_ROWS, ROWS, SELECTORS
 
 
 # JD's list timestamps have second resolution. Later purchases stay outside
@@ -23,7 +25,7 @@ ID = r"[0-9]{8,24}"
 MONEY = r"((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]{1,2})?)"
 LABELLED_ID = re.compile(r"(?m)^[ \t]*(?:订单编号|订单号|子单号)\s*[:：]?\s*(" + ID + r")[ \t]*$")
 AMOUNTS = re.compile(
-    r"(?m)^\s*(?:订单实付金额|实付金额|实际支付金额|实付款|应付总额|订单应付金额|应付金额)"
+    r"(?m)^\s*(订单实付金额|实付金额|实际支付金额|实付款|应付总额|订单应付金额|应付金额)"
     r"\s*[:：]?\s*[￥¥]?\s*" + MONEY + r"\s*元?\s*$"
 )
 CHANNEL = re.compile(r"(?m)^[ \t]*(?:支付方式|付款方式|支付渠道|支付工具)[ \t]*[:：]?[ \t]*\n?[ \t]*([^\n]+)$")
@@ -46,7 +48,7 @@ class Detail:
     merchant_paid_at: str | None = None
 
 
-def detail_evidence(text, order_id, cents, periods):
+def detail_evidence(text, order_id, cents, periods, receipt_discount=0):
     """A cancelled or contradictory detail cannot corroborate an order."""
     text = text.replace("\xa0", " ").replace("\r", "")
     if CLOSED.search(text):
@@ -54,9 +56,14 @@ def detail_evidence(text, order_id, cents, periods):
     ids = set(LABELLED_ID.findall(text))
     if ids and ids != {order_id}:
         raise NeedsHuman("京东详情显示的订单号与候选记录冲突。")
-    amounts = {Decimal(value.replace(",", "")) * 100 for value in AMOUNTS.findall(text)}
-    if amounts and amounts != {cents}:
-        raise NeedsHuman("京东详情的应付或实付金额与本次白条报价不一致。")
+    amounts = set()
+    for label, value in AMOUNTS.findall(text):
+        amount = Decimal(value.replace(",", "")) * 100
+        # Some JD pages show the pre-incentive amount due next to the net
+        # amount actually paid. A gross amount never proves a payment.
+        if amount != cents and not ("应付" in label and receipt_discount > 0 and amount == cents + receipt_discount):
+            raise NeedsHuman("京东详情的应付或实付金额与本次白条报价不一致。")
+        amounts.add(amount)
     channels = {label.strip() for label in CHANNEL.findall(text)}
     credit = bool(channels) and all(BAITIAO.fullmatch(label) for label in channels)
     for label in channels:
@@ -65,7 +72,7 @@ def detail_evidence(text, order_id, cents, periods):
             raise NeedsHuman("京东详情的白条期数与提交时选择的期数不一致。")
     if any(re.search("微信|银行卡|储蓄卡|信用卡|组合支付|混合支付|余额支付|先享后付", label) for label in channels):
         raise NeedsHuman("京东详情的付款方式与本次白条方案不一致。")
-    if ids != {order_id} or amounts != {cents}:
+    if ids != {order_id} or cents not in amounts:
         return Detail()
     normalized = LABELLED_ID.sub(lambda match: f"订单编号：{match[1]}", text)
     normalized = AMOUNTS.sub(lambda match: match[0].replace(",", ""), normalized)
@@ -77,48 +84,105 @@ def detail_evidence(text, order_id, cents, periods):
                   paid.get("merchant_paid_at") if paid else None)
 
 
-async def read_detail(browser, order_id, cents, periods):
+async def open_list_detail(browser, page, orders_url, order_id, popups):
+    """Follow the detail control belonging to this order on JD's own listing."""
+    parts = urlsplit(orders_url)
+    if (parts.scheme, parts.netloc) != ("https", "order.jd.com"):
+        return None
+    await page.goto(orders_url, wait_until="domcontentloaded", timeout=7000)
+    await check_page_access(browser, page)
+    cards = page.locator(ROWS)
+    try:
+        await cards.first.wait_for(state="attached", timeout=3000)
+    except BrowserError:
+        return None
+    rows = await cards.evaluate_all(READ_ROWS, dict(SELECTORS, banner=BANNER))
+    matches = [row for row in rows if not row["banner"] and set(row["ids"]) == {order_id}]
+    if len(matches) != 1:
+        return None
+    card = cards.nth(matches[0]["index"])
+    action = card.get_by_text("订单详情", exact=True)
+    if await action.count() != 1 or not await action.is_visible():
+        return None
+    source_url = page.url
+    await action.click(timeout=3000)
+    # The merchant can navigate this tab or open a new one. Subscribe on the
+    # source tab so unrelated tabs never supply an order or get closed here.
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if len(popups) > 1:
+            raise NeedsHuman("订单详情同时打开了多个窗口，未能唯一核实。")
+        target = popups[0] if popups else page
+        oid = detail_order_id(target.url)
+        if oid:
+            if oid != order_id:
+                raise NeedsHuman("订单详情链接指向了其他订单号。")
+            return target
+        if target.url != "about:blank" and (popups or target.url != source_url):
+            return target
+        await asyncio.sleep(.1)
+    return None
+
+
+async def read_detail(browser, order_id, cents, periods, orders_url=None, receipt_discount=0):
     """Read an official single-order detail; never interact with a payment control."""
     if not re.fullmatch(ID, order_id):
         raise NeedsHuman("候选订单号格式不明确。")
     check_access(browser)
     context = await browser.ensure()
     page = await context.new_page()
-    keep = False
+    popups = []
+    def opened(popup):
+        popups.append(popup)
+    page.on("popup", opened)
+    keep = None
+    target = page
     try:
-        await page.goto(f"https://details.jd.com/normal/item.action?orderid={order_id}",
-                        wait_until="domcontentloaded", timeout=7000)
-        text = await check_page_access(browser, page)
-        if detail_order_id(page.url) != order_id:
+        selected = await open_list_detail(browser, page, orders_url, order_id, popups) if orders_url else None
+        if selected is None:
+            await page.goto(f"https://details.jd.com/normal/item.action?orderid={order_id}",
+                            wait_until="domcontentloaded", timeout=7000)
+        else:
+            target = selected
+        text = await check_page_access(browser, target)
+        if detail_order_id(target.url) != order_id:
             return Detail()
-        if not LABELLED_ID.search(text):
+        if not LABELLED_ID.search(text) or not AMOUNTS.search(text):
             try:
-                await page.get_by_text(re.compile(r"订单编号|订单号|子单号")).first.wait_for(timeout=2000)
+                await target.wait_for_function("""() => {
+                    const text = document.body.innerText;
+                    return /订单编号|订单号|子单号/.test(text) && /实付款|实付金额|实际支付金额|应付总额|应付金额/.test(text);
+                }""", timeout=2500)
             except BrowserError:
                 pass
-            text = await check_page_access(browser, page)
-        if detail_order_id(page.url) != order_id:
+            text = await check_page_access(browser, target)
+        if detail_order_id(target.url) != order_id:
             return Detail()
-        return detail_evidence(text, order_id, cents, periods)
+        return detail_evidence(text, order_id, cents, periods, receipt_discount)
     except AccessLimited:
-        keep = True
+        keep = target
         raise
     except BrowserError:
         return Detail()
     finally:
-        if not keep:
-            await page.close()
+        page.remove_listener("popup", opened)
+        for tab in [*popups, page]:
+            if tab is not keep and not tab.is_closed():
+                await tab.close()
 
 
-def matching_orders(orders, baseline, config, since, total, expected_id):
+def matching_orders(orders, baseline, config, since, total, expected_id, discount=0):
     until = min(since + CREATION_DELAY, datetime.now(CHINA) + CLOCK_SKEW)
+    prices = {total}
+    if expected_id and type(discount) is int and discount > 0:
+        prices.add(total + discount)
     return [o for o in orders
             if o["id"] not in baseline and (expected_id is None or expected_id == o["id"])
             and o["stamp"] and since - CLOCK_SKEW <= o["stamp"] <= until
-            and o["skus"] == {config.product.sku} and o["quantity"] == config.quantity and o["total"] == total]
+            and o["skus"] == {config.product.sku} and o["quantity"] == config.quantity and o["total"] in prices]
 
 
-async def reconcile(adapter, config, baseline, since, total):
+async def reconcile(adapter, config, baseline, since, total, discount=0):
     from baitiao_config import BaitiaoOrderResult
 
     read_baseline = getattr(adapter, "baitiao_saved_baseline", None)
@@ -142,7 +206,7 @@ async def reconcile(adapter, config, baseline, since, total):
         if expected and expected in baseline:
             raise NeedsHuman("提交回执指向历史订单。")
         orders = await adapter._orders(config, since=since, baseline=baseline)
-        matches = matching_orders(orders, baseline, config, since, total, expected)
+        matches = matching_orders(orders, baseline, config, since, total, expected, discount)
         if len(matches) > 1:
             raise NeedsHuman("提交时间范围内出现多笔符合条件的订单，无法唯一归属。")
         if not matches:
@@ -152,7 +216,8 @@ async def reconcile(adapter, config, baseline, since, total):
         row = matches[0]
         if row.get("cancelled"):
             raise NeedsHuman("京东显示该笔订单已取消或关闭。")
-        detail = await read_detail(adapter.browser, row["id"], total, config.baitiao_periods)
+        detail = await read_detail(adapter.browser, row["id"], total, config.baitiao_periods,
+                                   adapter.urls.orders, discount if expected else 0)
         # An API receipt may arrive while the read-only details GET is in flight.
         if adapter.submit_probe is not None:
             adapter.submit_probe.check()
@@ -172,6 +237,7 @@ async def reconcile(adapter, config, baseline, since, total):
         return BaitiaoOrderResult(
             outcome="created", order_id=row["id"], sku=config.product.sku, total_cents=total,
             message="已自动核实本次订单。", settlement_state=state, url=adapter.urls.orders,
+            checkout_quote_cents=total, order_list_cents=row["total"], paid_verified_cents=total if detail.paid else None,
             merchant_paid_at=detail.merchant_paid_at, paid_observed_ns=time.monotonic_ns() if detail.paid else None,
             paid_observed_at=datetime.now(CHINA).isoformat(timespec="milliseconds") if detail.paid else None,
         )

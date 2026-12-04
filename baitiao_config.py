@@ -50,6 +50,9 @@ class BaitiaoTaskConfig(TaskConfig):
 
 class BaitiaoOrderResult(OrderResult):
     settlement_state: Literal["paid_verified", "pending_payment", "order_verified", "unknown"] = "unknown"
+    order_list_cents: int | None = None
+    checkout_quote_cents: int | None = None
+    paid_verified_cents: int | None = None
     paid_observed_at: str | None = None
     merchant_paid_at: str | None = None
     paid_observed_ns: int | None = None
@@ -90,6 +93,7 @@ def _install_order_lifecycle(engine, data):
         if confirmed:
             pending = result.settlement_state == "pending_payment"
             paid = (result.settlement_state == "paid_verified" and result.paid_observed_at
+                    and result.paid_verified_cents == result.total_cents
                     and result.paid_observed_ns is not None and result.paid_observed_ns > 0)
             if paid:
                 try:
@@ -100,7 +104,12 @@ def _install_order_lifecycle(engine, data):
             state = "paid_verified" if paid else "pending_payment" if pending else "order_verified"
             detail = {"pending_payment": "京东显示待付款", "paid_verified": "京东详情已确认付款",
                       "order_verified": "已确认下单，京东尚未显示付款凭据"}[state]
-            message = f"已核实白条订单 {candidate}，核验总额 ¥{result.total_cents / 100:.2f}，{detail}"
+            amounts = f"结算报价 ¥{result.total_cents / 100:.2f}"
+            if result.order_list_cents is not None and result.order_list_cents != result.total_cents:
+                amounts += f"，订单列表金额 ¥{result.order_list_cents / 100:.2f}"
+            if paid:
+                amounts = f"实付 ¥{result.paid_verified_cents / 100:.2f}"
+            message = f"已核实白条订单 {candidate}，{amounts}，{detail}"
             if paid:
                 save_receipt(data, task_id, order_ref(task_id, candidate), result.merchant_paid_at,
                              result.paid_observed_ns, result.paid_observed_at)

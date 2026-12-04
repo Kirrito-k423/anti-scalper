@@ -104,3 +104,52 @@ async def test_paid_page_must_match_saved_order_and_immutable_run(tmp_path):
     assert receipts(tmp_path)["t", order_ref("t", OID)]["merchant_paid_at"] is None
     task["result"]["order_id"] = "111111111111"
     assert not await verify_open_detail(app, tmp_path, run, [page])
+
+
+@pytest.mark.parametrize("same_process", [True, False])
+def test_recovered_receipt_links_to_original_dispatch_only(tmp_path, same_process):
+    from task_profile import build_task_profile, payment_receipts_by_run
+
+    ref = order_ref("t", OID)
+    base, dispatch, candidate = observations()
+    base = dict(base, mode="purchase")
+    candidate = dict(candidate, event="order_candidate")
+    final = dict(candidate, event="final", status="waiting_human", outcome="unknown")
+    purchase = [base, dispatch, candidate, final]
+    previous = [dict(e, run_id="prior") for e in (base, dict(dispatch, event="submit_intent"), final)]
+    recovery = [dict(base, run_id="later", mode="reconcile"),
+                dict(candidate, run_id="later", event="order_matched_on_recovery")]
+    runs = {"prior": previous, "r": purchase, "later": recovery}
+    saved = {("t", ref): {"at": "2026-12-04T00:01:00+08:00", "process_id": "p" if same_process else "other",
+                          "merchant_paid_at": None, "monotonic_ns": 8_000_000_000}}
+    linked = payment_receipts_by_run(runs, saved)
+    assert set(linked) == {"r", "later"}
+    result = summarize(purchase, saved, linked=linked)
+    assert result["paid_observed_at"] == saved["t", ref]["at"] and result["status"] == "paid_verified"
+    assert result["submit_to_paid_ms"] == (7000 if same_process else None)
+    assert result["paid_duration_clock"] == ("monotonic" if same_process else None)
+    assert result["order_at"] is None and result["submit_to_order_ms"] is None
+    assert not summarize(previous, saved, linked=linked)["paid_observed_at"]
+    task = {"id": "t", "config": {"scheduled_at": base["at"]}, "status": "succeeded"}
+    chart = build_task_profile(task, [], runs, saved, "p")
+    by_id = {row["run_id"]: row for row in chart["runs"]}
+    assert by_id["r"]["status"] == "paid_verified" and by_id["prior"]["status"] == "waiting_human"
+    assert ("payment_observation" in [s["id"] for s in by_id["r"]["phases"]]) is same_process
+
+
+def test_candidate_receipt_must_be_unique_and_after_dispatch():
+    from task_profile import payment_receipts_by_run
+
+    start, dispatch, matched = observations()
+    start["mode"] = "purchase"
+    candidate = dict(matched, event="order_candidate")
+    saved = {("t", matched["order_ref"]): {"at": matched["at"], "process_id": "p", "monotonic_ns": 2_000_000_000}}
+    single = [start, dispatch, candidate]
+    for invalid in ([start, candidate], [start, candidate, dispatch],
+                    single + [dict(candidate, order_ref="other")],
+                    single + [dict(candidate, event="http_response_sample", signal="conflict")]):
+        assert not payment_receipts_by_run({"r": invalid}, saved)
+    assert not payment_receipts_by_run({"r": single, "other": [dict(e, run_id="other") for e in single]}, saved)
+    assert not payment_receipts_by_run({"r": single}, {("another-task", matched["order_ref"]): saved["t", matched["order_ref"]]})
+    saved["t", matched["order_ref"]]["monotonic_ns"] = 1
+    assert not payment_receipts_by_run({"r": single}, saved)
