@@ -13,7 +13,7 @@ def test_payment_form_in_built_workbench():
     configure_browser_cache()
     dist = UPSTREAM / "frontend/dist"
     now = datetime.now(timezone(timedelta(hours=8)))
-    scheduled = now + timedelta(days=1)
+    scheduled = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
     product = {"sku": "123456789012", "title": "离线测试水", "platform": "jd", "spec": "500ml",
                "url": "https://item.jd.com/123456789012.html", "checked_at": now.isoformat()}
     base_config = {"product": product, "scheduled_at": scheduled.isoformat(), "quantity": 1,
@@ -72,7 +72,8 @@ def test_payment_form_in_built_workbench():
         page.locator("#product-source").fill(product["sku"])
         page.get_by_role("button", name="解析", exact=True).click()
         page.get_by_text("已解析京东商品", exact=True).wait_for()
-        page.locator("#sale-time").fill(scheduled.strftime("%Y-%m-%dT%H:%M:%S"))
+        # Chromium normalizes zero seconds away in datetime-local controls.
+        page.locator("#sale-time").fill(scheduled.strftime("%Y-%m-%dT%H:%M"))
         page.locator("#use-api").check()
         page.locator("#skip-checks").check()
         plan.select_option("1")
